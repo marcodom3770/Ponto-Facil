@@ -13,6 +13,8 @@ interface PersistentLunchNotificationProps {
   startTimeStr: string;
   expectedEndTimeStr: string;
   notificationStatus?: string;
+  autoLunchReturnEnabled?: boolean;
+  onToggleAutoLunchReturn?: () => void;
   onEnableNotifications?: () => void;
   onCancel: () => void;
   onFastForwardDemo: () => void;
@@ -24,6 +26,8 @@ export const PersistentLunchNotification: React.FC<PersistentLunchNotificationPr
   startTimeStr,
   expectedEndTimeStr,
   notificationStatus = 'default',
+  autoLunchReturnEnabled = false,
+  onToggleAutoLunchReturn,
   onEnableNotifications,
   onCancel,
   onFastForwardDemo,
@@ -192,10 +196,14 @@ export const PersistentLunchNotification: React.FC<PersistentLunchNotificationPr
       )}
 
       <div className="flex items-center justify-between gap-2 pt-1">
-        <div className="flex items-center gap-1.5 text-[11px] pf-text-secondary">
+        <div className="flex items-center gap-1.5 text-[11px] pf-text-secondary min-w-0">
           <Bell className={`w-3.5 h-3.5 shrink-0 ${isPreAlertActive ? 'text-amber-500 animate-pulse' : 'pf-text-accent'}`} />
-          <span>
-            {isPreAlertActive ? 'Alarme final em segundos...' : 'Pré-aviso 1m + alarme no retorno'}
+          <span className="truncate">
+            {autoLunchReturnEnabled
+              ? 'Baterá retorno sozinho ao zerar'
+              : isPreAlertActive
+                ? 'Alarme final em segundos...'
+                : 'Pré-aviso 1m + alarme no retorno'}
           </span>
         </div>
 
@@ -203,12 +211,31 @@ export const PersistentLunchNotification: React.FC<PersistentLunchNotificationPr
           type="button"
           onClick={onFastForwardDemo}
           title="Acelera o tempo para 5 segundos para testar o alarme imediatamente"
-          className="inline-flex items-center gap-1 px-2.5 py-1 pf-bg-accent-soft hover:opacity-90 pf-text-accent border pf-border-accent rounded-lg text-[10px] font-semibold transition cursor-pointer"
+          className="inline-flex items-center gap-1 px-2.5 py-1 pf-bg-accent-soft hover:opacity-90 pf-text-accent border pf-border-accent rounded-lg text-[10px] font-semibold transition cursor-pointer shrink-0"
         >
           <FastForward className="w-3 h-3" />
           <span>Testar Alarme (5s)</span>
         </button>
       </div>
+
+      {onToggleAutoLunchReturn && (
+        <div className="mt-2 pt-2 border-t pf-border flex items-center justify-between gap-2 text-[10px]">
+          <span className="pf-text-muted">
+            Retorno automático ao zerar:
+          </span>
+          <button
+            type="button"
+            onClick={onToggleAutoLunchReturn}
+            className={`px-2 py-0.5 rounded-md font-bold border cursor-pointer transition ${
+              autoLunchReturnEnabled
+                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+                : 'pf-surface-muted pf-text-muted pf-border'
+            }`}
+          >
+            {autoLunchReturnEnabled ? 'Ativado' : 'Opcional (Desligado)'}
+          </button>
+        </div>
+      )}
     </div>
   );
 };

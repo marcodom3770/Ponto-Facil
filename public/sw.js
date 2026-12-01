@@ -528,6 +528,45 @@ self.addEventListener('push', (event) => {
         return;
       }
 
+      if (pushType === 'auto_punch') {
+        const succeeded = Boolean(data.success);
+        await self.registration.showNotification(
+          data.title ||
+            (succeeded
+              ? '✅ Ponto Automático Batido!'
+              : '⚠️ Falha no Ponto Programado'),
+          {
+            body:
+              data.body ||
+              (succeeded
+                ? `Marcação registrada automaticamente às ${data.localShortTime || '--:--'}.`
+                : 'Não foi possível bater automaticamente. Toque para conferir.'),
+            icon: '/pwa-192x192.png',
+            badge: '/icon.svg',
+            tag: `ponto-auto-${data.executionId || Date.now()}`,
+            renotify: true,
+            requireInteraction: !succeeded,
+            silent: false,
+            vibrate: succeeded ? [180, 80, 240] : [400, 150, 400],
+            data: { action: succeeded ? 'abrir' : 'bater_ponto', url: '/' },
+            actions: succeeded
+              ? [{ action: 'abrir', title: 'Ver Espelho' }]
+              : [{ action: 'bater_ponto', title: 'Bater Agora' }],
+          }
+        );
+
+        try {
+          const clientList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+          for (const client of clientList) {
+            client.postMessage({
+              type: 'AUTO_PUNCH_SERVER_SYNC',
+              execution: data.execution || null,
+            });
+          }
+        } catch {}
+        return;
+      }
+
       if (pushType === 'test') {
         await self.registration.showNotification(
           data.title || '🔔 Push Real (App Fechado) — PontoFácil',

@@ -6,6 +6,8 @@ interface LunchPromptModalProps {
   isOpen: boolean;
   registeredTime: string;
   durationMinutes?: number;
+  autoLunchReturnEnabled?: boolean;
+  onToggleAutoLunchReturn?: (enabled: boolean) => void;
   onConfirmLunch: () => void;
   onDismiss: () => void;
 }
@@ -14,6 +16,8 @@ export const LunchPromptModal: React.FC<LunchPromptModalProps> = ({
   isOpen,
   registeredTime,
   durationMinutes = 60,
+  autoLunchReturnEnabled = false,
+  onToggleAutoLunchReturn,
   onConfirmLunch,
   onDismiss,
 }) => {
@@ -52,6 +56,19 @@ export const LunchPromptModal: React.FC<LunchPromptModalProps> = ({
             <strong className="font-mono pf-text-accent">{zeroSecondEndTime || '--:--:00'}</strong>{' '}
             (no início do minuto, com segundos zerados) mesmo com a tela bloqueada!
           </p>
+
+          {onToggleAutoLunchReturn && (
+            <label className="mt-3 pt-3 border-t pf-border flex items-center justify-center gap-2 text-xs font-bold cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoLunchReturnEnabled}
+                onChange={(e) => onToggleAutoLunchReturn(e.target.checked)}
+                className="w-4 h-4 rounded"
+                style={{ accentColor: 'var(--pf-accent)' }}
+              />
+              <span>Bater ponto de retorno sozinho ao terminar (opcional)</span>
+            </label>
+          )}
         </div>
 
         <div className="grid grid-cols-2 gap-3">

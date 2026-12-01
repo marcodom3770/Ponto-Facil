@@ -11,6 +11,17 @@ import {
   ScheduledLunchPush,
 } from './src/utils/web-push-server';
 import { buildAndroidNativeWrapperZip } from './src/utils/android-wrapper';
+import {
+  createUserKeyHash,
+  decryptCredentialField,
+  deriveStorageKey,
+  encryptCredentialField,
+  executeServerPortalPunch,
+  formatLocalDateParts,
+  PersistedAutoPunchStore,
+  ServerAutoPunchJobRecord,
+} from './src/utils/server-auto-punch';
+import type { ScheduledPunchMode, ScheduledPunchRecurrence, ServerAutoPunchExecution } from './src/utils/auto-scheduler';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -509,7 +520,7 @@ async function startServer() {
   const isProduction = process.env.NODE_ENV === 'production';
 
   // Apply JSON body parser ONLY to internal app API routes (never to proxied LG/Norber /api/* routes!)
-  app.use(['/api/portal', '/api/ponto', '/api/push'], express.json());
+  app.use(['/api/portal', '/api/ponto', '/api/push', '/api/auto-punch'], express.json());
 
   // Health endpoint
   app.get('/api/health', (_req, res) => {
@@ -731,6 +742,473 @@ async function startServer() {
     res.setHeader('Content-Disposition', 'attachment; filename="PontoFacilAndroid.zip"');
     res.setHeader('Content-Length', String(zipBuffer.length));
     return res.send(zipBuffer);
+  });
+
+  // ── CLOUD SCHEDULED AUTO-PUNCH & OFFLINE FALLBACK SCHEDULER ───────────────
+  const autoPunchStoragePath = process.env.PONTOFACIL_AUTO_PUNCH_FILE?.trim()
+    ? path.resolve(process.env.PONTOFACIL_AUTO_PUNCH_FILE.trim())
+    : path.resolve(__dirname, '.pontofacil-auto-punches.json');
+  const autoPunchCryptoKey = deriveStorageKey(
+    process.env.PONTOFACIL_SERVER_SECRET?.trim() || vapidKeys.privateKeyPem
+  );
+  const autoPunchJobs = new Map<string, ServerAutoPunchJobRecord>();
+  const autoPunchExecutions: ServerAutoPunchExecution[] = [];
+  const SERVER_HANDOFF_DELAY_MS = 4000;
+  const SERVER_MAX_CATCHUP_MS = 15 * 60 * 1000;
+
+  // Scoped CORS for /api/auto-punch/* so static hosts (e.g., GitHub Pages) can talk to a Node 24h backend
+  app.use('/api/auto-punch', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      try {
+        const parsedOrigin = new URL(origin);
+        const h = parsedOrigin.hostname.toLowerCase();
+        const isAllowedOrigin =
+          (parsedOrigin.protocol === 'https:' &&
+            (h.endsWith('.github.io') ||
+              h.endsWith('.run.app') ||
+              h.endsWith('.onrender.com') ||
+              h.endsWith('.railway.app') ||
+              h.endsWith('.fly.dev') ||
+              h.endsWith('.vercel.app') ||
+              h.endsWith('.netlify.app'))) ||
+          (parsedOrigin.protocol === 'http:' && (h === 'localhost' || h === '127.0.0.1'));
+        if (isAllowedOrigin) {
+          res.setHeader('Access-Control-Allow-Origin', origin);
+          res.setHeader('Vary', 'Origin');
+          res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+        }
+      } catch {
+        // Ignore malformed Origin header
+      }
+    }
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+    return next();
+  });
+
+  const persistAutoPunchStore = () => {
+    try {
+      const payload: PersistedAutoPunchStore = {
+        jobs: [...autoPunchJobs.values()],
+        executions: autoPunchExecutions.slice(0, 60),
+      };
+      fs.writeFileSync(autoPunchStoragePath, JSON.stringify(payload, null, 2), 'utf8');
+    } catch {
+      // Non-fatal on read-only filesystems
+    }
+  };
+
+  try {
+    if (fs.existsSync(autoPunchStoragePath)) {
+      const raw = JSON.parse(fs.readFileSync(autoPunchStoragePath, 'utf8')) as Partial<PersistedAutoPunchStore>;
+      if (Array.isArray(raw.jobs)) {
+        for (const item of raw.jobs) {
+          if (item?.jobId && item?.userKey && item?.encryptedUsuario && item?.encryptedSenha) {
+            autoPunchJobs.set(`${item.userKey}:${item.jobId}`, item);
+          }
+        }
+      }
+      if (Array.isArray(raw.executions)) {
+        for (const ex of raw.executions.slice(0, 60)) {
+          if (ex?.executionId) autoPunchExecutions.push(ex);
+        }
+      }
+    }
+  } catch {
+    // Ignore corrupted cache
+  }
+
+  let autoPunchLoopBusy = false;
+  const processDueAutoPunchJobs = async (): Promise<{ checked: number; executed: number }> => {
+    if (autoPunchLoopBusy || autoPunchJobs.size === 0) {
+      return { checked: autoPunchJobs.size, executed: 0 };
+    }
+    autoPunchLoopBusy = true;
+    let executed = 0;
+    try {
+      const now = Date.now();
+      let dirty = false;
+
+      for (const [compositeKey, job] of autoPunchJobs.entries()) {
+        if (!job.enabled || !Number.isFinite(job.targetEpoch)) continue;
+
+        const elapsed = now - job.targetEpoch;
+        if (elapsed < SERVER_HANDOFF_DELAY_MS) continue;
+
+        if (elapsed > SERVER_MAX_CATCHUP_MS) {
+          if (job.recurrence === 'daily') {
+            while (job.targetEpoch + SERVER_MAX_CATCHUP_MS < now) {
+              job.targetEpoch += 24 * 3600 * 1000;
+            }
+          } else {
+            job.enabled = false;
+          }
+          dirty = true;
+          continue;
+        }
+
+        // Skip if an open online browser already claimed/completed this trigger recently
+        if (job.completedAt && Math.abs(job.completedAt - job.targetEpoch) < 10 * 60 * 1000) {
+          continue;
+        }
+        if (job.claimedByClientAt && now - job.claimedByClientAt < 120_000) {
+          continue;
+        }
+
+        let plainUser = '';
+        let plainPass = '';
+        try {
+          plainUser = decryptCredentialField(job.encryptedUsuario, autoPunchCryptoKey);
+          plainPass = decryptCredentialField(job.encryptedSenha, autoPunchCryptoKey);
+        } catch {
+          job.enabled = false;
+          dirty = true;
+          continue;
+        }
+
+        // Mark claimed before awaiting network calls so overlapping ticks cannot fire twice
+        job.claimedByClientAt = now;
+        dirty = true;
+
+        const execResult = await executeServerPortalPunch({
+          usuario: plainUser,
+          senha: plainPass,
+          mode: job.mode,
+          authenticateFn: authenticateWithPortalServer,
+          buildCookieHeaderFn: buildCookieHeaderForHost,
+        });
+
+        const execDate = new Date();
+        const parts = formatLocalDateParts(
+          execDate,
+          job.timeZone || 'America/Sao_Paulo',
+          job.timezoneOffsetMinutes ?? 180
+        );
+        const executionId = `srv-${execDate.getTime()}-${crypto.randomBytes(3).toString('hex')}`;
+
+        const execution: ServerAutoPunchExecution = {
+          executionId,
+          jobId: job.jobId,
+          userKey: job.userKey,
+          kind: job.kind,
+          executedAtIso: execDate.toISOString(),
+          localTimeStr: parts.localTimeStr,
+          localShortTime: parts.localShortTime,
+          localDateStr: parts.localDateStr,
+          localRawDate: parts.localRawDate,
+          mode: job.mode,
+          success: execResult.success,
+          error: execResult.error,
+          portalPunches: execResult.portalPunches,
+        };
+
+        autoPunchExecutions.unshift(execution);
+        if (autoPunchExecutions.length > 60) autoPunchExecutions.length = 60;
+
+        job.completedAt = execDate.getTime();
+        job.lastRunDateRaw = parts.localRawDate;
+        job.claimedByClientAt = undefined;
+
+        if (job.recurrence === 'daily') {
+          job.targetEpoch += 24 * 3600 * 1000;
+          job.enabled = true;
+        } else {
+          job.enabled = false;
+        }
+
+        const targetSub =
+          job.subscription ||
+          (pushSubscriptions.size === 1 ? [...pushSubscriptions.values()][0] : undefined);
+
+        if (targetSub) {
+          void sendWebPushNotification(
+            targetSub,
+            {
+              type: 'auto_punch',
+              executionId,
+              success: execResult.success,
+              localShortTime: parts.localShortTime,
+              execution: { ...execution, userKey: job.userKey },
+              title: execResult.success
+                ? `✅ Ponto Automático Batido (${parts.localShortTime})`
+                : '⚠️ Falha no Ponto Programado Automático',
+              body: execResult.success
+                ? job.kind === 'lunch_return'
+                  ? `Retorno do almoço registrado em 2º plano às ${parts.localShortTime}.`
+                  : `Horário programado (${job.targetTime}) batido automaticamente às ${parts.localShortTime}.`
+                : execResult.error || 'Verifique sua conexão e credenciais no app.',
+            },
+            vapidKeys
+          );
+        }
+
+        // Tag composite key reference kept in Map
+        autoPunchJobs.set(compositeKey, job);
+        executed += 1;
+      }
+
+      if (dirty) persistAutoPunchStore();
+      return { checked: autoPunchJobs.size, executed };
+    } finally {
+      autoPunchLoopBusy = false;
+    }
+  };
+
+  setInterval(() => {
+    void processDueAutoPunchJobs();
+  }, 1000);
+
+  app.all('/api/auto-punch/tick', async (_req, res) => {
+    const result = await processDueAutoPunchJobs();
+    const activeJobs = [...autoPunchJobs.values()].filter((j) => j.enabled).length;
+    return res.json({
+      ok: true,
+      serverMode: 'node-24h',
+      activeJobs,
+      checked: result.checked,
+      executed: result.executed,
+      serverTimeIso: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/auto-punch/schedule', (req, res) => {
+    const usuario = String(req.body?.usuario || '').trim();
+    const senha = String(req.body?.senha || '').trim();
+    const timeZone = String(req.body?.timeZone || 'America/Sao_Paulo').trim() || 'America/Sao_Paulo';
+    const timezoneOffsetMinutes = Number.isFinite(Number(req.body?.timezoneOffsetMinutes))
+      ? Number(req.body.timezoneOffsetMinutes)
+      : 180;
+    const rawJobs = Array.isArray(req.body?.jobs) ? req.body.jobs : [];
+    const sub = req.body?.subscription as PushSubscriptionJSON | undefined;
+
+    if (!usuario || !senha) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Configure login e senha do portal antes de ativar o agendamento na nuvem.',
+      });
+    }
+
+    const userKey = createUserKeyHash(usuario);
+    const encUser = encryptCredentialField(usuario, autoPunchCryptoKey);
+    const encPass = encryptCredentialField(senha, autoPunchCryptoKey);
+
+    if (sub?.endpoint && sub?.keys?.p256dh && sub?.keys?.auth) {
+      pushSubscriptions.set(sub.endpoint, sub);
+    }
+
+    const incomingIds = new Set<string>();
+    for (const item of rawJobs) {
+      if (!item || typeof item !== 'object') continue;
+      const jobId = String(item.jobId || '').trim();
+      const kind = item.kind === 'lunch_return' ? 'lunch_return' : 'scheduled';
+      const targetEpoch = Number(item.targetEpoch);
+      const targetTime = String(item.targetTime || '--:--').slice(0, 5);
+      const recurrence: ScheduledPunchRecurrence = item.recurrence === 'daily' ? 'daily' : 'once';
+      const mode: ScheduledPunchMode = item.mode === 'simulado' ? 'simulado' : 'real';
+      const enabled = Boolean(item.enabled);
+
+      if (!jobId || !Number.isFinite(targetEpoch)) continue;
+      const compositeKey = `${userKey}:${jobId}`;
+      incomingIds.add(compositeKey);
+      const prev = autoPunchJobs.get(compositeKey);
+
+      autoPunchJobs.set(compositeKey, {
+        jobId,
+        kind,
+        targetTime,
+        targetEpoch,
+        recurrence,
+        mode,
+        enabled,
+        label: typeof item.label === 'string' ? item.label.slice(0, 80) : undefined,
+        timeZone,
+        timezoneOffsetMinutes,
+        encryptedUsuario: encUser,
+        encryptedSenha: encPass,
+        userKey,
+        subscription: sub?.endpoint ? sub : prev?.subscription,
+        claimedByClientAt:
+          prev && prev.targetEpoch === targetEpoch ? prev.claimedByClientAt : undefined,
+        completedAt: prev && prev.targetEpoch === targetEpoch ? prev.completedAt : undefined,
+        lastRunDateRaw: prev?.lastRunDateRaw,
+      });
+    }
+
+    for (const [key, existing] of autoPunchJobs.entries()) {
+      if (existing.userKey === userKey && !incomingIds.has(key)) {
+        autoPunchJobs.delete(key);
+      }
+    }
+
+    persistAutoPunchStore();
+
+    const activeCount = [...autoPunchJobs.values()].filter(
+      (j) => j.userKey === userKey && j.enabled
+    ).length;
+
+    return res.json({
+      ok: true,
+      serverMode: 'node-24h',
+      userKey,
+      activeCount,
+      serverTimeIso: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/auto-punch/claim', (req, res) => {
+    const usuario = String(req.body?.usuario || '').trim();
+    const jobId = String(req.body?.jobId || '').trim();
+    if (!usuario || !jobId) {
+      return res.status(400).json({ ok: false, error: 'Parâmetros ausentes.' });
+    }
+    const userKey = createUserKeyHash(usuario);
+    const key = `${userKey}:${jobId}`;
+    const job = autoPunchJobs.get(key);
+    if (!job) {
+      return res.json({ ok: true, alreadyExecuted: false });
+    }
+    if (job.completedAt && Date.now() - job.completedAt < 10 * 60 * 1000) {
+      return res.json({ ok: true, alreadyExecuted: true });
+    }
+    job.claimedByClientAt = Date.now();
+    persistAutoPunchStore();
+    return res.json({ ok: true, alreadyExecuted: false });
+  });
+
+  app.post('/api/auto-punch/mark-executed', (req, res) => {
+    const usuario = String(req.body?.usuario || '').trim();
+    const jobId = String(req.body?.jobId || '').trim();
+    const nextTargetEpoch = Number(req.body?.nextTargetEpoch);
+    if (!usuario || !jobId) {
+      return res.status(400).json({ ok: false, error: 'Parâmetros ausentes.' });
+    }
+    const userKey = createUserKeyHash(usuario);
+    const key = `${userKey}:${jobId}`;
+    const job = autoPunchJobs.get(key);
+    if (job) {
+      job.completedAt = Date.now();
+      job.claimedByClientAt = undefined;
+      if (job.recurrence === 'daily' && Number.isFinite(nextTargetEpoch)) {
+        job.targetEpoch = nextTargetEpoch;
+        job.enabled = true;
+      } else {
+        job.enabled = false;
+      }
+      persistAutoPunchStore();
+    }
+    return res.json({ ok: true });
+  });
+
+  app.get('/api/auto-punch/status', (req, res) => {
+    const userKey = String(req.query.userKey || '').trim();
+    if (!userKey) {
+      return res.json({
+        ok: true,
+        serverMode: 'node-24h',
+        cloudBackupActive: true,
+        jobs: [],
+        executions: [],
+      });
+    }
+    const jobs = [...autoPunchJobs.values()]
+      .filter((j) => j.userKey === userKey)
+      .map((j) => ({
+        jobId: j.jobId,
+        kind: j.kind,
+        targetTime: j.targetTime,
+        targetEpoch: j.targetEpoch,
+        recurrence: j.recurrence,
+        mode: j.mode,
+        enabled: j.enabled,
+        completedAt: j.completedAt,
+      }));
+    const matchingExecutions = autoPunchExecutions
+      .filter((ex) => jobs.some((j) => j.jobId === ex.jobId) || (ex as ServerAutoPunchExecution & { userKey?: string }).userKey === userKey)
+      .slice(0, 20);
+
+    return res.json({
+      ok: true,
+      serverMode: 'node-24h',
+      cloudBackupActive: true,
+      jobs,
+      executions: matchingExecutions,
+    });
+  });
+
+  app.post('/api/auto-punch/status', (req, res) => {
+    const usuario = String(req.body?.usuario || '').trim();
+    if (!usuario) {
+      return res.json({
+        ok: true,
+        serverMode: 'node-24h',
+        cloudBackupActive: true,
+        jobs: [],
+        executions: [],
+      });
+    }
+    const userKey = createUserKeyHash(usuario);
+    const jobs = [...autoPunchJobs.values()]
+      .filter((j) => j.userKey === userKey)
+      .map((j) => ({
+        jobId: j.jobId,
+        kind: j.kind,
+        targetTime: j.targetTime,
+        targetEpoch: j.targetEpoch,
+        recurrence: j.recurrence,
+        mode: j.mode,
+        enabled: j.enabled,
+        completedAt: j.completedAt,
+      }));
+    const jobIds = new Set(jobs.map((j) => j.jobId));
+    const matchingExecutions = autoPunchExecutions
+      .filter((ex) => jobIds.has(ex.jobId) || (ex as ServerAutoPunchExecution & { userKey?: string }).userKey === userKey)
+      .slice(0, 20);
+
+    return res.json({
+      ok: true,
+      serverMode: 'node-24h',
+      userKey,
+      cloudBackupActive: true,
+      jobs,
+      executions: matchingExecutions,
+    });
+  });
+
+  app.post('/api/auto-punch/run-now', async (req, res) => {
+    const usuario = String(req.body?.usuario || '').trim();
+    const senha = String(req.body?.senha || '').trim();
+    const mode: ScheduledPunchMode = req.body?.mode === 'simulado' ? 'simulado' : 'real';
+    const timeZone = String(req.body?.timeZone || 'America/Sao_Paulo').trim() || 'America/Sao_Paulo';
+    const timezoneOffsetMinutes = Number.isFinite(Number(req.body?.timezoneOffsetMinutes))
+      ? Number(req.body.timezoneOffsetMinutes)
+      : 180;
+
+    if (!usuario || !senha) {
+      return res.status(400).json({ ok: false, error: 'Usuário e senha são obrigatórios.' });
+    }
+
+    const result = await executeServerPortalPunch({
+      usuario,
+      senha,
+      mode,
+      authenticateFn: authenticateWithPortalServer,
+      buildCookieHeaderFn: buildCookieHeaderForHost,
+    });
+    const parts = formatLocalDateParts(new Date(), timeZone, timezoneOffsetMinutes);
+
+    return res.status(result.success ? 200 : 502).json({
+      ok: result.success,
+      error: result.error,
+      portalPunches: result.portalPunches,
+      localTimeStr: parts.localTimeStr,
+      localShortTime: parts.localShortTime,
+      localDateStr: parts.localDateStr,
+      localRawDate: parts.localRawDate,
+      logs: result.logs,
+    });
   });
 
   // ── PORTAL INTERACTIVE SESSION INIT ──────────────────────────────────────
@@ -1894,6 +2372,7 @@ async function startServer() {
       req.path === '/portal-embed' ||
       req.path.startsWith('/ponto/') ||
       req.path.startsWith('/push/') ||
+      req.path.startsWith('/auto-punch/') ||
       req.path.startsWith('/android-wrapper/');
     if (!isInternalApi && (hasSidCookie || referer.includes('/autoatendimento') || referer.includes('/autenticacao') || referer.includes('/lg-p/'))) {
       return handlePortalProxy(req, res, 'pnb-prd-aa.lgcloud.com.br', req.originalUrl);

@@ -10,3 +10,4 @@ coverage/
 metadata.json
 .pontofacil-vapid.json
 .pontofacil-push-schedules.json
+.pontofacil-auto-punches.json

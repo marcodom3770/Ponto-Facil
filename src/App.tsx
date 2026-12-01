@@ -82,6 +82,23 @@ import { MobileWidgetStudio } from './components/MobileWidgetStudio';
 import { VisualStudioPanel } from './components/VisualStudioPanel';
 import { TestResultModal } from './components/TestResultModal';
 import { PortalInteractiveModal } from './components/PortalInteractiveModal';
+import { AutoPunchSchedulerCard } from './components/AutoPunchSchedulerCard';
+import {
+  AutoPunchConfig,
+  DEFAULT_AUTO_PUNCH_CONFIG,
+  ScheduledPunchJob,
+  ScheduledPunchMode,
+  ScheduledPunchRecurrence,
+  ServerAutoPunchExecution,
+  advanceJobAfterExecution,
+  buildCloudApiUrl,
+  computeNextScheduledEpoch,
+  isScheduledJobExpired,
+  isValidCloudServerUrl,
+  reconcileServerExecutions,
+  shouldTriggerAutoLunchReturn,
+  shouldTriggerScheduledJob,
+} from './utils/auto-scheduler';
 import {
   registerServiceWorker,
   startMobileLunchNotification,
@@ -93,6 +110,7 @@ import {
   syncMobileTodayWidget,
   clearMobileTodayWidget,
   ensureWebPushSubscription,
+  getExistingWebPushSubscription,
   scheduleServerLunchPush,
   cancelServerLunchPush,
   scheduleAndroidNativeLunchAlarm,
@@ -221,6 +239,30 @@ export default function App() {
     getMobileNotificationStatus()
   );
 
+  // Scheduled Auto-Punch & Optional Auto-Lunch-Return State
+  const [autoPunchConfig, setAutoPunchConfig] = useState<AutoPunchConfig>(DEFAULT_AUTO_PUNCH_CONFIG);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [cloudSyncInfo, setCloudSyncInfo] = useState<{
+    activeCount: number;
+    backendAvailable: boolean | null;
+    syncedAt?: string;
+    syncing: boolean;
+    error?: string;
+  }>({ activeCount: 0, backendAvailable: null, syncing: false });
+  const processedCloudExecIdsRef = useRef<string[]>([]);
+  const runningJobIdsRef = useRef<Set<string>>(new Set());
+  const skipNextLunchPromptRef = useRef<boolean>(false);
+  const activeScheduledJobRef = useRef<{
+    jobId: string;
+    recurrence: ScheduledPunchRecurrence;
+    targetTime: string;
+  } | null>(null);
+  const autoLunchReturnInFlightRef = useRef<boolean>(false);
+  const punchesRef = useRef<PunchRecord[]>([]);
+  punchesRef.current = punches;
+
   // Execution Mode State (100% preserved)
   const [humanMode, setHumanMode] = useState<boolean>(() => {
     try {
@@ -308,6 +350,18 @@ export default function App() {
         }
         if (parsedCfg.workSchedule) setWorkSchedule(parsedCfg.workSchedule);
         if (parsedCfg.bancoBaseline) setBancoBaseline(parsedCfg.bancoBaseline);
+        if (parsedCfg.autoPunchConfig) {
+          setAutoPunchConfig({
+            ...DEFAULT_AUTO_PUNCH_CONFIG,
+            ...parsedCfg.autoPunchConfig,
+            scheduledJobs: Array.isArray(parsedCfg.autoPunchConfig.scheduledJobs)
+              ? parsedCfg.autoPunchConfig.scheduledJobs
+              : [],
+          });
+        }
+        if (Array.isArray(parsedCfg.processedCloudExecIds)) {
+          processedCloudExecIdsRef.current = parsedCfg.processedCloudExecIds;
+        }
       }
 
       const storedHistory = localStorage.getItem(STORAGE_KEYS.HISTORY);
@@ -424,12 +478,287 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
+  const persistConfigPatch = useCallback((patch: Record<string, unknown>) => {
+    try {
+      const existingRaw = localStorage.getItem(STORAGE_KEYS.CONFIG);
+      const parsed = existingRaw ? JSON.parse(existingRaw) : {};
+      localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify({ ...parsed, ...patch }));
+    } catch {}
+  }, []);
+
+  const syncAutoPunchToServer = useCallback(
+    async (
+      cfgOverride?: AutoPunchConfig,
+      lunchOverride?: { active: boolean; targetEpoch: number | null; expectedEndStr: string }
+    ) => {
+      if (!usuario || !senha) return;
+      const cfg = cfgOverride || autoPunchConfig;
+      const isLunchActiveNow = lunchOverride ? lunchOverride.active : lunchActive;
+      const targetLunchEpoch = lunchOverride ? lunchOverride.targetEpoch : lunchTargetEpoch;
+      const endLunchStr = lunchOverride ? lunchOverride.expectedEndStr : expectedEndTimeStr;
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+      const jobsPayload: Array<{
+        jobId: string;
+        kind: 'scheduled' | 'lunch_return';
+        targetTime: string;
+        targetEpoch: number;
+        recurrence: ScheduledPunchRecurrence;
+        mode: ScheduledPunchMode;
+        enabled: boolean;
+        label?: string;
+      }> = cfg.scheduledJobs
+        .filter((j) => j.enabled)
+        .map((j) => ({
+          jobId: j.id,
+          kind: 'scheduled',
+          targetTime: j.targetTime,
+          targetEpoch: j.targetEpoch,
+          recurrence: j.recurrence,
+          mode: j.punchMode,
+          enabled: true,
+          label: j.label,
+        }));
+
+      if (cfg.autoLunchReturnEnabled && isLunchActiveNow && targetLunchEpoch) {
+        jobsPayload.push({
+          jobId: 'lunch-auto-return',
+          kind: 'lunch_return',
+          targetTime: (endLunchStr || '--:--').slice(0, 5),
+          targetEpoch: targetLunchEpoch,
+          recurrence: 'once',
+          mode: cfg.autoLunchReturnMode || (useSimulation ? 'simulado' : 'real'),
+          enabled: true,
+          label: 'Retorno automático do almoço',
+        });
+      }
+
+      const cloudBaseUrl = cfg.cloudServerUrl;
+      setCloudSyncInfo((prev) => ({ ...prev, syncing: true, error: undefined }));
+      try {
+        const subscription = await getExistingWebPushSubscription();
+        const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Sao_Paulo';
+        const res = await fetch(buildCloudApiUrl('/api/auto-punch/schedule', cloudBaseUrl), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            usuario,
+            senha,
+            timeZone,
+            timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+            jobs: jobsPayload,
+            subscription,
+          }),
+        });
+        const contentType = res.headers.get('content-type') || '';
+        const data = contentType.includes('application/json')
+          ? ((await res.json().catch(() => ({}))) as {
+              ok?: boolean;
+              serverMode?: string;
+              activeCount?: number;
+              error?: string;
+            })
+          : {};
+        if (res.ok && data.ok && data.serverMode === 'node-24h') {
+          setCloudSyncInfo({
+            activeCount: data.activeCount ?? jobsPayload.length,
+            backendAvailable: true,
+            syncedAt: new Date().toISOString(),
+            syncing: false,
+          });
+        } else {
+          const isStaticHost = res.status === 404 || res.status === 405 || !contentType.includes('application/json');
+          setCloudSyncInfo((prev) => ({
+            ...prev,
+            backendAvailable: isStaticHost ? false : prev.backendAvailable,
+            syncing: false,
+            error: isStaticHost
+              ? 'Hospedagem estática detectada (ex: GitHub Pages). Sem servidor 24h conectado.'
+              : data.error || 'Falha ao sincronizar com a nuvem.',
+          }));
+        }
+      } catch {
+        setCloudSyncInfo((prev) => ({
+          ...prev,
+          backendAvailable: false,
+          syncing: false,
+          error: 'Servidor 24h inacessível ou sem conexão no momento.',
+        }));
+      }
+    },
+    [
+      usuario,
+      senha,
+      autoPunchConfig,
+      lunchActive,
+      lunchTargetEpoch,
+      expectedEndTimeStr,
+      useSimulation,
+    ]
+  );
+
+  const pullCloudExecutionStatus = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    try {
+      const res = await fetch(
+        buildCloudApiUrl('/api/auto-punch/status', autoPunchConfig.cloudServerUrl),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ usuario: usuario || '' }),
+        }
+      );
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        setCloudSyncInfo((prev) => ({
+          ...prev,
+          backendAvailable: false,
+          error:
+            res.status === 404 || !contentType.includes('application/json')
+              ? 'Este endereço não possui servidor Node 24h ativo (ex: GitHub Pages estático).'
+              : prev.error,
+        }));
+        return;
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        serverMode?: string;
+        cloudBackupActive?: boolean;
+        jobs?: Array<{
+          jobId: string;
+          enabled: boolean;
+          targetEpoch: number;
+          completedAt?: number;
+        }>;
+        executions?: ServerAutoPunchExecution[];
+      };
+
+      const hasNodeBackend = Boolean(data.ok && (data.serverMode === 'node-24h' || data.cloudBackupActive));
+      if (!hasNodeBackend) {
+        setCloudSyncInfo((prev) => ({ ...prev, backendAvailable: false }));
+        return;
+      }
+
+      const activeFromServer = Array.isArray(data.jobs)
+        ? data.jobs.filter((j) => j.enabled).length
+        : 0;
+
+      setCloudSyncInfo((prev) => ({
+        ...prev,
+        backendAvailable: true,
+        activeCount: usuario ? activeFromServer : prev.activeCount,
+        syncedAt: new Date().toISOString(),
+        error: undefined,
+      }));
+
+      if (!usuario) return;
+
+      const executions = Array.isArray(data.executions) ? data.executions : [];
+      if (executions.length > 0) {
+        const reconciled = reconcileServerExecutions(
+          punchesRef.current,
+          executions,
+          processedCloudExecIdsRef.current
+        );
+        if (reconciled.processedIds.length !== processedCloudExecIdsRef.current.length) {
+          processedCloudExecIdsRef.current = reconciled.processedIds.slice(-100);
+          persistConfigPatch({ processedCloudExecIds: processedCloudExecIdsRef.current });
+        }
+        if (reconciled.newlyAdded.length > 0) {
+          setPunches(reconciled.punches);
+          localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(reconciled.punches));
+          playPunchSuccessSound();
+          const latest = reconciled.newlyAdded[0];
+          showTimedToast(
+            `☁️ Ponto automático registrado pela nuvem às ${latest.shortTime || latest.time}!`
+          );
+        }
+
+        const lunchDone = executions.find(
+          (ex) =>
+            ex.kind === 'lunch_return' &&
+            ex.success &&
+            lunchTargetEpoch &&
+            Math.abs(new Date(ex.executedAtIso).getTime() - lunchTargetEpoch) < 15 * 60 * 1000
+        );
+        if (lunchDone && lunchActive) {
+          stopAlarmLoop();
+          stopLunchBackgroundKeepAlive();
+          setShowAlarmModal(false);
+          setLunchActive(false);
+          setLunchTargetEpoch(null);
+          clearMobileLunchNotification();
+          void cancelServerLunchPush();
+          cancelAndroidNativeLunchAlarm();
+          localStorage.removeItem(STORAGE_KEYS.ACTIVE_LUNCH);
+        }
+      }
+
+      if (Array.isArray(data.jobs)) {
+        const serverMap = new Map(data.jobs.map((j) => [j.jobId, j]));
+        setAutoPunchConfig((prev) => {
+          let changed = false;
+          const nextJobs = prev.scheduledJobs.map((localJob) => {
+            const srv = serverMap.get(localJob.id);
+            if (!srv) return localJob;
+            if (localJob.enabled && !srv.enabled && srv.completedAt) {
+              changed = true;
+              return {
+                ...localJob,
+                enabled: false,
+                status: 'completed' as const,
+                executedAt: new Date(srv.completedAt).toISOString(),
+              };
+            }
+            if (
+              localJob.recurrence === 'daily' &&
+              srv.targetEpoch > localJob.targetEpoch + 60_000
+            ) {
+              changed = true;
+              return {
+                ...localJob,
+                targetEpoch: srv.targetEpoch,
+                status: 'pending' as const,
+                executedAt: srv.completedAt ? new Date(srv.completedAt).toISOString() : localJob.executedAt,
+              };
+            }
+            return localJob;
+          });
+          if (!changed) return prev;
+          const updated = { ...prev, scheduledJobs: nextJobs };
+          persistConfigPatch({ autoPunchConfig: updated });
+          return updated;
+        });
+      }
+    } catch {
+      setCloudSyncInfo((prev) => ({
+        ...prev,
+        backendAvailable: false,
+      }));
+    }
+  }, [
+    usuario,
+    autoPunchConfig.cloudServerUrl,
+    lunchActive,
+    lunchTargetEpoch,
+    persistConfigPatch,
+    showTimedToast,
+  ]);
+
+  const executeAutoLunchReturnRef = useRef<() => Promise<void>>(async () => {});
+
   const triggerLunchCompletedAlarm = useCallback(
     (durationMins: number) => {
       setLunchActive(false);
       setLunchTargetEpoch(null);
       stopLunchBackgroundKeepAlive();
       localStorage.removeItem(STORAGE_KEYS.ACTIVE_LUNCH);
+
+      if (autoPunchConfig.autoLunchReturnEnabled && !autoLunchReturnInFlightRef.current) {
+        void executeAutoLunchReturnRef.current();
+        return;
+      }
 
       startAlarmLoop(alarmSoundId);
       setShowAlarmModal(true);
@@ -440,7 +769,7 @@ export default function App() {
         'Hora de retornar! Deseja abrir o portal e bater o ponto de retorno agora?'
       );
     },
-    [alarmSoundId]
+    [alarmSoundId, autoPunchConfig.autoLunchReturnEnabled]
   );
 
   // Lunch Countdown ticker
@@ -454,7 +783,10 @@ export default function App() {
         lunchTargetEpoch ?? undefined
       );
       setRemainingSeconds(left);
-      if (left <= 0) {
+      if (
+        shouldTriggerAutoLunchReturn(lunchActive, left, autoPunchConfig) ||
+        left <= 0
+      ) {
         triggerLunchCompletedAlarm(lunchDurationMinutes);
         return true;
       }
@@ -464,13 +796,22 @@ export default function App() {
       if (tick()) clearInterval(interval);
     }, 1000);
     return () => clearInterval(interval);
-  }, [lunchActive, lunchStartEpoch, lunchTargetEpoch, lunchDurationMinutes, triggerLunchCompletedAlarm]);
+  }, [
+    lunchActive,
+    lunchStartEpoch,
+    lunchTargetEpoch,
+    lunchDurationMinutes,
+    autoPunchConfig,
+    triggerLunchCompletedAlarm,
+  ]);
 
-  // Immediate catch-up on app foreground
+  // Immediate catch-up on app foreground & network reconnection
   useEffect(() => {
     const handleResumeCheck = () => {
+      setIsOnline(typeof navigator !== 'undefined' ? navigator.onLine : true);
       setNotificationPermission(getMobileNotificationStatus());
       checkMobileLunchNotification();
+      void pullCloudExecutionStatus();
       if (lunchActive && lunchStartEpoch) {
         const left = calculateRemainingSeconds(
           lunchStartEpoch,
@@ -482,15 +823,32 @@ export default function App() {
         if (left <= 0) triggerLunchCompletedAlarm(lunchDurationMinutes);
       }
     };
+    const handleOffline = () => setIsOnline(false);
+    const handleOnline = () => {
+      setIsOnline(true);
+      void pullCloudExecutionStatus().then(() => syncAutoPunchToServer());
+    };
     document.addEventListener('visibilitychange', handleResumeCheck);
     window.addEventListener('focus', handleResumeCheck);
     window.addEventListener('pageshow', handleResumeCheck);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
     return () => {
       document.removeEventListener('visibilitychange', handleResumeCheck);
       window.removeEventListener('focus', handleResumeCheck);
       window.removeEventListener('pageshow', handleResumeCheck);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
     };
-  }, [lunchActive, lunchStartEpoch, lunchTargetEpoch, lunchDurationMinutes, triggerLunchCompletedAlarm]);
+  }, [
+    lunchActive,
+    lunchStartEpoch,
+    lunchTargetEpoch,
+    lunchDurationMinutes,
+    triggerLunchCompletedAlarm,
+    pullCloudExecutionStatus,
+    syncAutoPunchToServer,
+  ]);
 
   // Sync live daily punch widget whenever today's punches / widgetPinned / privacyMode change
   useEffect(() => {
@@ -518,14 +876,6 @@ export default function App() {
     setIsConfigured(true);
     localStorage.setItem(STORAGE_KEYS.CREDS, JSON.stringify(credentials));
   };
-
-  const persistConfigPatch = useCallback((patch: Record<string, unknown>) => {
-    try {
-      const existingRaw = localStorage.getItem(STORAGE_KEYS.CONFIG);
-      const parsed = existingRaw ? JSON.parse(existingRaw) : {};
-      localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify({ ...parsed, ...patch }));
-    } catch {}
-  }, []);
 
   const handleUpdateVisual = useCallback(
     (patch: Partial<VisualThemeConfig>) => {
@@ -808,12 +1158,29 @@ export default function App() {
   const handleConfirmPunchFromX = useCallback(
     (
       punchDate: Date,
-      options?: boolean | { isAuto?: boolean; isSimulated?: boolean; portalPunches?: string[] }
+      options?:
+        | boolean
+        | {
+            isAuto?: boolean;
+            isSimulated?: boolean;
+            portalPunches?: string[];
+            skipLunchPrompt?: boolean;
+            customNote?: string;
+          }
     ) => {
       setShowPortalInteractive(false);
       const isSimulated = typeof options === 'boolean' ? options : Boolean(options?.isSimulated);
       const isAuto = typeof options === 'object' ? Boolean(options?.isAuto) : false;
-      const portalPunches = typeof options === 'object' && Array.isArray(options?.portalPunches) ? options.portalPunches : [];
+      const skipLunchPrompt =
+        typeof options === 'object'
+          ? Boolean(options?.skipLunchPrompt) || skipNextLunchPromptRef.current
+          : skipNextLunchPromptRef.current;
+      skipNextLunchPromptRef.current = false;
+      const customNote = typeof options === 'object' ? options?.customNote : undefined;
+      const portalPunches =
+        typeof options === 'object' && Array.isArray(options?.portalPunches)
+          ? options.portalPunches
+          : [];
 
       const recordedTime = formatTime(punchDate);
       const shortT = formatShortTime(punchDate);
@@ -862,17 +1229,42 @@ export default function App() {
           isLunch: punchType === 'almoco_ida',
           type: punchType,
           status: isSimulated ? 'simulado' : 'confirmado',
-          note: isSimulated
-            ? 'Simulação de teste'
-            : isAuto
-              ? 'Batido automaticamente no Portal Nossa Gente (Marcar ponto + Sim)'
-              : 'Gravado via confirmação no ✕ da tela oficial',
+          note:
+            customNote ||
+            (isSimulated
+              ? 'Simulação de teste'
+              : isAuto
+                ? 'Batido automaticamente no Portal Nossa Gente (Marcar ponto + Sim)'
+                : 'Gravado via confirmação no ✕ da tela oficial'),
         };
 
         const updated = [newRecord, ...extraFromPortal, ...prev];
         localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(updated));
         return updated;
       });
+
+      if (activeScheduledJobRef.current) {
+        const activeMeta = activeScheduledJobRef.current;
+        activeScheduledJobRef.current = null;
+        if (usuario && typeof navigator !== 'undefined' && navigator.onLine) {
+          const nextEpoch =
+            activeMeta.recurrence === 'daily'
+              ? computeNextScheduledEpoch(activeMeta.targetTime, punchDate, todayRaw).targetEpoch
+              : undefined;
+          void fetch(
+            buildCloudApiUrl('/api/auto-punch/mark-executed', autoPunchConfig.cloudServerUrl),
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                usuario,
+                jobId: activeMeta.jobId,
+                nextTargetEpoch: nextEpoch,
+              }),
+            }
+          ).catch(() => undefined);
+        }
+      }
 
       playPunchSuccessSound();
       try {
@@ -882,9 +1274,11 @@ export default function App() {
       } catch {}
       setLastPunchTime(recordedTime);
       setLastPunchEpoch(punchDate.getTime());
-      setShowLunchPrompt(true);
+      if (!skipLunchPrompt) {
+        setShowLunchPrompt(true);
+      }
     },
-    []
+    [usuario, autoPunchConfig.cloudServerUrl]
   );
 
   const handleInitiatePunch = useCallback(
@@ -922,6 +1316,329 @@ export default function App() {
     },
     [usuario, senha, useSimulation, humanMode, handleConfirmPunchFromX]
   );
+
+  const executeBackgroundOrInteractivePunch = useCallback(
+    async (params: {
+      mode: ScheduledPunchMode;
+      kind: 'scheduled' | 'lunch_return';
+      jobId: string;
+      recurrence?: ScheduledPunchRecurrence;
+      targetTime?: string;
+      label?: string;
+    }): Promise<{ success: boolean; error?: string; alreadyHandledByCloud?: boolean }> => {
+      if (!usuario || !senha) {
+        return { success: false, error: 'Credenciais do portal não configuradas.' };
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return { success: false, error: 'Dispositivo sem internet.' };
+      }
+
+      // Claim on cloud server first so client & cloud never punch twice
+      try {
+        const claimRes = await fetch(
+          buildCloudApiUrl('/api/auto-punch/claim', autoPunchConfig.cloudServerUrl),
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ usuario, jobId: params.jobId }),
+          }
+        );
+        if (claimRes.ok) {
+          const claimData = (await claimRes.json()) as { alreadyExecuted?: boolean };
+          if (claimData.alreadyExecuted) {
+            await pullCloudExecutionStatus();
+            return { success: true, alreadyHandledByCloud: true };
+          }
+        }
+      } catch {
+        // Proceed locally if server unreachable
+      }
+
+      const skipPrompt = params.kind === 'lunch_return';
+      const customNote =
+        params.mode === 'simulado'
+          ? params.kind === 'lunch_return'
+            ? 'Retorno automático do almoço (Simulado)'
+            : `Ponto programado (${params.label || params.targetTime || ''}) · Simulado`
+          : params.kind === 'lunch_return'
+            ? 'Retorno automático do almoço no Portal Nossa Gente'
+            : `Ponto programado automaticamente (${params.label || params.targetTime || ''})`;
+
+      if (params.mode === 'simulado') {
+        const now = new Date();
+        handleConfirmPunchFromX(now, {
+          isSimulated: true,
+          isAuto: true,
+          skipLunchPrompt: skipPrompt,
+          customNote,
+        });
+        showTimedToast(
+          skipPrompt
+            ? '🤖 Retorno automático do almoço (simulado) registrado!'
+            : `🤖 Ponto programado (${params.targetTime || ''}) simulado com sucesso!`
+        );
+        return { success: true };
+      }
+
+      // Real online punch: silent API execution when Auto 2º Plano or tab hidden; visible portal modal when Auto Ao Vivo & visible
+      const shouldRunSilentServer =
+        autoVisibility === 'background' ||
+        (typeof document !== 'undefined' && document.visibilityState !== 'visible');
+
+      if (shouldRunSilentServer) {
+        setIsPunching(true);
+        setPunchError(null);
+        setPunchProgressMessage(
+          skipPrompt
+            ? 'Registrando retorno automático do almoço no Portal Nossa Gente...'
+            : `Registrando ponto programado (${params.targetTime || ''}) automaticamente...`
+        );
+        try {
+          const timeZone =
+            Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Sao_Paulo';
+          const res = await fetch(
+            buildCloudApiUrl('/api/auto-punch/run-now', autoPunchConfig.cloudServerUrl),
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                usuario,
+                senha,
+                mode: 'real',
+                timeZone,
+                timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+              }),
+            }
+          );
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            error?: string;
+            portalPunches?: string[];
+          };
+          setIsPunching(false);
+          setPunchProgressMessage('');
+
+          if (res.ok && data.ok) {
+            const now = new Date();
+            handleConfirmPunchFromX(now, {
+              isAuto: true,
+              isSimulated: false,
+              portalPunches: data.portalPunches,
+              skipLunchPrompt: skipPrompt,
+              customNote,
+            });
+            void fetch(
+              buildCloudApiUrl('/api/auto-punch/mark-executed', autoPunchConfig.cloudServerUrl),
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  usuario,
+                  jobId: params.jobId,
+                  nextTargetEpoch:
+                    params.recurrence === 'daily' && params.targetTime
+                      ? computeNextScheduledEpoch(
+                          params.targetTime,
+                          now,
+                          formatLocalRawDate(now)
+                        ).targetEpoch
+                      : undefined,
+                }),
+              }
+            ).catch(() => undefined);
+
+            showTimedToast(
+              skipPrompt
+                ? '✅ Retorno do almoço batido automaticamente no Portal!'
+                : `✅ Ponto programado das ${params.targetTime || ''} batido automaticamente!`
+            );
+            triggerSystemNotification(
+              '✅ Ponto Automático Confirmado!',
+              skipPrompt
+                ? 'Seu retorno do almoço foi registrado no Portal Nossa Gente.'
+                : `Horário ${params.targetTime || ''} registrado no Portal Nossa Gente.`
+            );
+            return { success: true };
+          }
+
+          setPunchError(
+            data.error || 'Falha no envio automático em 2º plano. Abrindo portal para concluir...'
+          );
+        } catch (err) {
+          setIsPunching(false);
+          setPunchProgressMessage('');
+          setPunchError(
+            err instanceof Error ? err.message : 'Erro de rede ao bater ponto automático.'
+          );
+        }
+      }
+
+      // Live visible mode or fallback: open interactive portal automation modal
+      skipNextLunchPromptRef.current = skipPrompt;
+      activeScheduledJobRef.current = {
+        jobId: params.jobId,
+        recurrence: params.recurrence || 'once',
+        targetTime: params.targetTime || '',
+      };
+      setPortalFlowMode('auto_punch');
+      setShowPortalInteractive(true);
+      return { success: true };
+    },
+    [
+      usuario,
+      senha,
+      autoVisibility,
+      handleConfirmPunchFromX,
+      pullCloudExecutionStatus,
+      showTimedToast,
+    ]
+  );
+
+  executeAutoLunchReturnRef.current = async () => {
+    if (autoLunchReturnInFlightRef.current) return;
+    autoLunchReturnInFlightRef.current = true;
+    try {
+      stopAlarmLoop();
+      stopLunchBackgroundKeepAlive();
+      setShowAlarmModal(false);
+      clearMobileLunchNotification();
+      void cancelServerLunchPush();
+      cancelAndroidNativeLunchAlarm();
+
+      await executeBackgroundOrInteractivePunch({
+        mode: autoPunchConfig.autoLunchReturnMode || (useSimulation ? 'simulado' : 'real'),
+        kind: 'lunch_return',
+        jobId: 'lunch-auto-return',
+        label: 'Retorno do Almoço',
+      });
+    } finally {
+      autoLunchReturnInFlightRef.current = false;
+    }
+  };
+
+  // 1-Second Scheduler Ticker for Programmed Punch Jobs + Offline Catch-Up
+  useEffect(() => {
+    const enabledPending = autoPunchConfig.scheduledJobs.filter(
+      (j) => j.enabled && j.status === 'pending'
+    );
+    if (enabledPending.length === 0) return;
+
+    const tick = () => {
+      const now = Date.now();
+      const online = typeof navigator === 'undefined' ? true : navigator.onLine;
+
+      let expiredChanges = false;
+      const checkedJobs = autoPunchConfig.scheduledJobs.map((job) => {
+        if (isScheduledJobExpired(job, now)) {
+          expiredChanges = true;
+          if (job.recurrence === 'daily') {
+            return advanceJobAfterExecution(
+              job,
+              new Date(now),
+              false,
+              'Horário anterior expirou offline — reagendado para amanhã'
+            );
+          }
+          return {
+            ...job,
+            enabled: false,
+            status: 'failed' as const,
+            lastError: 'Sem internet durante a janela de 5 min após o horário programado.',
+          };
+        }
+        return job;
+      });
+
+      if (expiredChanges) {
+        const nextCfg = { ...autoPunchConfig, scheduledJobs: checkedJobs };
+        setAutoPunchConfig(nextCfg);
+        persistConfigPatch({ autoPunchConfig: nextCfg });
+        return;
+      }
+
+      if (!online) return;
+
+      for (const job of autoPunchConfig.scheduledJobs) {
+        if (runningJobIdsRef.current.has(job.id)) continue;
+        if (!shouldTriggerScheduledJob(job, now)) continue;
+
+        runningJobIdsRef.current.add(job.id);
+        void executeBackgroundOrInteractivePunch({
+          mode: job.punchMode,
+          kind: 'scheduled',
+          jobId: job.id,
+          recurrence: job.recurrence,
+          targetTime: job.targetTime,
+          label: job.label,
+        })
+          .then((res) => {
+            setAutoPunchConfig((prev) => {
+              const nextJobs = prev.scheduledJobs.map((item) =>
+                item.id === job.id
+                  ? advanceJobAfterExecution(item, new Date(), res.success, res.error)
+                  : item
+              );
+              const nextCfg = { ...prev, scheduledJobs: nextJobs };
+              persistConfigPatch({ autoPunchConfig: nextCfg });
+              void syncAutoPunchToServer(nextCfg);
+              return nextCfg;
+            });
+          })
+          .finally(() => {
+            runningJobIdsRef.current.delete(job.id);
+          });
+      }
+    };
+
+    tick();
+    const interval = setInterval(tick, 1000);
+    return () => clearInterval(interval);
+  }, [
+    autoPunchConfig,
+    executeBackgroundOrInteractivePunch,
+    persistConfigPatch,
+    syncAutoPunchToServer,
+  ]);
+
+  // Periodic cloud reconciliation (probes backend on mount & pulls server-executed offline punches every 15s)
+  useEffect(() => {
+    void pullCloudExecutionStatus();
+    if (!isConfigured) return;
+    const hasPendingCloud =
+      autoPunchConfig.scheduledJobs.some((j) => j.enabled) ||
+      (lunchActive && autoPunchConfig.autoLunchReturnEnabled);
+    if (!hasPendingCloud) return;
+    const poll = setInterval(() => {
+      void pullCloudExecutionStatus();
+    }, 15000);
+    return () => clearInterval(poll);
+  }, [
+    isConfigured,
+    autoPunchConfig.scheduledJobs,
+    autoPunchConfig.autoLunchReturnEnabled,
+    lunchActive,
+    pullCloudExecutionStatus,
+  ]);
+
+  // Auto-sync schedules to cloud when credentials/config load
+  useEffect(() => {
+    if (!isConfigured) return;
+    const hasSomethingToArm =
+      autoPunchConfig.scheduledJobs.some((j) => j.enabled) ||
+      (lunchActive && autoPunchConfig.autoLunchReturnEnabled);
+    if (hasSomethingToArm) {
+      void syncAutoPunchToServer();
+    }
+  }, [
+    isConfigured,
+    autoPunchConfig.scheduledJobs,
+    autoPunchConfig.autoLunchReturnEnabled,
+    autoPunchConfig.autoLunchReturnMode,
+    lunchActive,
+    lunchTargetEpoch,
+    syncAutoPunchToServer,
+  ]);
 
   const handleTestPortalConnection = async (options?: {
     credentials?: { usuario: string; senha: string };
@@ -996,8 +1713,14 @@ export default function App() {
           setLunchActive(false);
           stopLunchBackgroundKeepAlive();
           localStorage.removeItem(STORAGE_KEYS.ACTIVE_LUNCH);
-          startAlarmLoop(alarmSoundId);
-          setShowAlarmModal(true);
+          if (autoPunchConfig.autoLunchReturnEnabled && !autoLunchReturnInFlightRef.current) {
+            void executeAutoLunchReturnRef.current();
+          } else {
+            startAlarmLoop(alarmSoundId);
+            setShowAlarmModal(true);
+          }
+        } else if (event.data?.type === 'AUTO_PUNCH_SERVER_SYNC') {
+          void pullCloudExecutionStatus();
         } else if (event.data?.type === 'PUSH_SUBSCRIPTION_CHANGED') {
           void ensureWebPushSubscription(false);
         }
@@ -1007,7 +1730,12 @@ export default function App() {
         navigator.serviceWorker.removeEventListener('message', handleSwMessage);
       };
     }
-  }, [handleInitiatePunch, alarmSoundId]);
+  }, [
+    handleInitiatePunch,
+    alarmSoundId,
+    autoPunchConfig.autoLunchReturnEnabled,
+    pullCloudExecutionStatus,
+  ]);
 
   const handleEnableMobileNotifications = async () => {
     unlockAudioEngine();
@@ -1186,6 +1914,120 @@ export default function App() {
     startMobileLunchNotification(fakeStart, lunchDurationMinutes, newEndStr, demoTarget);
     void scheduleServerLunchPush(demoTarget, lunchDurationMinutes, newEndStr);
     scheduleAndroidNativeLunchAlarm(demoTarget, newEndStr);
+    if (autoPunchConfig.autoLunchReturnEnabled) {
+      void syncAutoPunchToServer(autoPunchConfig, {
+        active: true,
+        targetEpoch: demoTarget,
+        expectedEndStr: newEndStr,
+      });
+    }
+  };
+
+  const handleAddScheduledPunch = (input: {
+    targetTime: string;
+    recurrence: ScheduledPunchRecurrence;
+    punchMode: ScheduledPunchMode;
+    label?: string;
+  }) => {
+    const { targetEpoch, isTomorrow } = computeNextScheduledEpoch(input.targetTime, new Date());
+    const newJob: ScheduledPunchJob = {
+      id: `sched-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      enabled: true,
+      targetTime: input.targetTime,
+      targetEpoch,
+      recurrence: input.recurrence,
+      punchMode: input.punchMode,
+      label: input.label,
+      status: 'pending',
+    };
+    const nextCfg: AutoPunchConfig = {
+      ...autoPunchConfig,
+      scheduledJobs: [newJob, ...autoPunchConfig.scheduledJobs],
+    };
+    setAutoPunchConfig(nextCfg);
+    persistConfigPatch({ autoPunchConfig: nextCfg });
+    void syncAutoPunchToServer(nextCfg);
+    showTimedToast(
+      `⏰ Ponto automático programado para ${isTomorrow ? 'amanhã' : 'hoje'} às ${input.targetTime}!`
+    );
+  };
+
+  const handleToggleScheduledPunch = (jobId: string) => {
+    const now = new Date();
+    const nextJobs = autoPunchConfig.scheduledJobs.map((j) => {
+      if (j.id !== jobId) return j;
+      const nextEnabled = !j.enabled;
+      if (!nextEnabled) {
+        return { ...j, enabled: false };
+      }
+      const { targetEpoch } = computeNextScheduledEpoch(j.targetTime, now);
+      return {
+        ...j,
+        enabled: true,
+        status: 'pending' as const,
+        targetEpoch,
+        lastError: undefined,
+      };
+    });
+    const nextCfg: AutoPunchConfig = { ...autoPunchConfig, scheduledJobs: nextJobs };
+    setAutoPunchConfig(nextCfg);
+    persistConfigPatch({ autoPunchConfig: nextCfg });
+    void syncAutoPunchToServer(nextCfg);
+  };
+
+  const handleDeleteScheduledPunch = (jobId: string) => {
+    const nextCfg: AutoPunchConfig = {
+      ...autoPunchConfig,
+      scheduledJobs: autoPunchConfig.scheduledJobs.filter((j) => j.id !== jobId),
+    };
+    setAutoPunchConfig(nextCfg);
+    persistConfigPatch({ autoPunchConfig: nextCfg });
+    void syncAutoPunchToServer(nextCfg);
+  };
+
+  const handleToggleAutoLunchReturn = (enabled: boolean) => {
+    const nextCfg: AutoPunchConfig = {
+      ...autoPunchConfig,
+      autoLunchReturnEnabled: enabled,
+    };
+    setAutoPunchConfig(nextCfg);
+    persistConfigPatch({ autoPunchConfig: nextCfg });
+    void syncAutoPunchToServer(nextCfg);
+    showTimedToast(
+      enabled
+        ? '🤖 Retorno automático do almoço ativado (baterá sozinho ao zerar).'
+        : '🔔 Retorno automático desativado (apenas tocará o alarme).'
+    );
+  };
+
+  const handleChangeAutoLunchMode = (mode: ScheduledPunchMode) => {
+    const nextCfg: AutoPunchConfig = {
+      ...autoPunchConfig,
+      autoLunchReturnMode: mode,
+    };
+    setAutoPunchConfig(nextCfg);
+    persistConfigPatch({ autoPunchConfig: nextCfg });
+    void syncAutoPunchToServer(nextCfg);
+  };
+
+  const handleUpdateCloudServerUrl = (rawUrl: string) => {
+    const cleaned = rawUrl.trim().replace(/\/+$/, '');
+    if (cleaned && !isValidCloudServerUrl(cleaned)) {
+      showTimedToast('Informe uma URL HTTPS válida (ou deixe vazio para o servidor atual).');
+      return;
+    }
+    const nextCfg: AutoPunchConfig = {
+      ...autoPunchConfig,
+      cloudServerUrl: cleaned,
+    };
+    setAutoPunchConfig(nextCfg);
+    persistConfigPatch({ autoPunchConfig: nextCfg });
+    void pullCloudExecutionStatus().then(() => syncAutoPunchToServer(nextCfg));
+    showTimedToast(
+      cleaned
+        ? '🔗 Endereço do servidor 24h atualizado e testado.'
+        : '🔗 Usando o servidor padrão do próprio site.'
+    );
   };
 
   const handleInitiatePunchFromAlarm = () => {
@@ -1676,6 +2518,26 @@ export default function App() {
               isVerifyingPunches={isVerifyingPunches}
             />
 
+            {/* Programmed Auto-Punch & Optional Auto Lunch Return Card */}
+            <AutoPunchSchedulerCard
+              config={autoPunchConfig}
+              currentDate={currentDate}
+              isConfigured={isConfigured}
+              isOnline={isOnline}
+              lunchActive={lunchActive}
+              expectedLunchEndStr={expectedEndTimeStr}
+              cloudSyncInfo={cloudSyncInfo}
+              onAddSchedule={handleAddScheduledPunch}
+              onToggleSchedule={handleToggleScheduledPunch}
+              onDeleteSchedule={handleDeleteScheduledPunch}
+              onToggleAutoLunchReturn={handleToggleAutoLunchReturn}
+              onChangeAutoLunchMode={handleChangeAutoLunchMode}
+              onUpdateCloudServerUrl={handleUpdateCloudServerUrl}
+              onSyncCloudNow={() => {
+                void pullCloudExecutionStatus().then(() => syncAutoPunchToServer());
+              }}
+            />
+
             {/* Compact Automation Guide */}
             <div className="w-full max-w-6xl pf-surface border pf-control-radius p-4 pf-text-muted text-xs flex items-start gap-3">
               <HelpCircle className="w-4 h-4 pf-text-accent shrink-0 mt-0.5" />
@@ -1791,6 +2653,10 @@ export default function App() {
           startTimeStr={lunchStartTimeStr}
           expectedEndTimeStr={expectedEndTimeStr}
           notificationStatus={notificationPermission}
+          autoLunchReturnEnabled={autoPunchConfig.autoLunchReturnEnabled}
+          onToggleAutoLunchReturn={() =>
+            handleToggleAutoLunchReturn(!autoPunchConfig.autoLunchReturnEnabled)
+          }
           onEnableNotifications={handleEnableMobileNotifications}
           onCancel={handleCancelLunch}
           onFastForwardDemo={handleFastForwardDemo}
@@ -1802,6 +2668,8 @@ export default function App() {
         isOpen={showLunchPrompt}
         registeredTime={lastPunchTime}
         durationMinutes={lunchDurationMinutes}
+        autoLunchReturnEnabled={autoPunchConfig.autoLunchReturnEnabled}
+        onToggleAutoLunchReturn={handleToggleAutoLunchReturn}
         onConfirmLunch={handleConfirmLunch}
         onDismiss={handleDismissLunch}
       />
