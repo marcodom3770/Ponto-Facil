@@ -307,6 +307,152 @@ export function reconcileServerExecutions(
   };
 }
 
+export interface ServerJobStatusSnapshot {
+  jobId: string;
+  enabled: boolean;
+  targetEpoch: number;
+  completedAt?: number;
+}
+
+/**
+ * Reconciles local scheduled jobs with cloud server status & executions,
+ * including recovering jobs that were prematurely flagged as offline-expired
+ * during a mount/reconnect race before the server response arrived.
+ */
+export function reconcileScheduledJobsWithServer(
+  localJobs: ScheduledPunchJob[],
+  serverJobs: ServerJobStatusSnapshot[],
+  executions: ServerAutoPunchExecution[]
+): { jobs: ScheduledPunchJob[]; changed: boolean } {
+  const serverMap = new Map(serverJobs.map((j) => [j.jobId, j]));
+  const latestExecByJob = new Map<string, ServerAutoPunchExecution>();
+
+  for (const ex of executions) {
+    const prev = latestExecByJob.get(ex.jobId);
+    if (!prev || ex.executedAtIso > prev.executedAtIso) {
+      latestExecByJob.set(ex.jobId, ex);
+    }
+  }
+
+  let changed = false;
+  const nextJobs = localJobs.map((localJob) => {
+    const srv = serverMap.get(localJob.id);
+    const exec = latestExecByJob.get(localJob.id);
+
+    const execEpoch = exec ? new Date(exec.executedAtIso).getTime() : NaN;
+    const execMatchesCurrentOrRecentCycle =
+      Boolean(exec) &&
+      Number.isFinite(execEpoch) &&
+      (Math.abs(execEpoch - localJob.targetEpoch) < 20 * 60 * 1000 ||
+        execEpoch >= localJob.targetEpoch - 60_000);
+
+    // 1. Direct execution receipt from server takes highest precedence
+    if (exec && execMatchesCurrentOrRecentCycle) {
+      const executedAt = exec.executedAtIso;
+      if (exec.success) {
+        if (localJob.recurrence === 'daily') {
+          const nextEpoch =
+            srv && srv.targetEpoch > localJob.targetEpoch + 60_000
+              ? srv.targetEpoch
+              : localJob.targetEpoch;
+          if (
+            localJob.status !== 'pending' ||
+            !localJob.enabled ||
+            localJob.lastError ||
+            nextEpoch !== localJob.targetEpoch ||
+            localJob.executedAt !== executedAt
+          ) {
+            changed = true;
+            return {
+              ...localJob,
+              enabled: true,
+              status: 'pending' as const,
+              targetEpoch: nextEpoch,
+              executedAt,
+              lastRunDateRaw: exec.localRawDate || localJob.lastRunDateRaw,
+              lastError: undefined,
+            };
+          }
+          return localJob;
+        }
+
+        if (
+          localJob.enabled ||
+          localJob.status !== 'completed' ||
+          localJob.lastError ||
+          localJob.executedAt !== executedAt
+        ) {
+          changed = true;
+          return {
+            ...localJob,
+            enabled: false,
+            status: 'completed' as const,
+            executedAt,
+            lastRunDateRaw: exec.localRawDate || localJob.lastRunDateRaw,
+            lastError: undefined,
+          };
+        }
+        return localJob;
+      }
+
+      const failMsg = exec.error || 'Falha ao executar na nuvem.';
+      if (localJob.status !== 'failed' || localJob.lastError !== failMsg) {
+        changed = true;
+        return {
+          ...localJob,
+          enabled: localJob.recurrence === 'daily' ? localJob.enabled : false,
+          status: 'failed' as const,
+          executedAt,
+          lastError: failMsg,
+        };
+      }
+      return localJob;
+    }
+
+    // 2. Server job completed flag (even if local tick marked it failed a moment earlier)
+    if (srv && !srv.enabled && srv.completedAt) {
+      const executedAt = new Date(srv.completedAt).toISOString();
+      if (
+        localJob.enabled ||
+        localJob.status !== 'completed' ||
+        Boolean(localJob.lastError)
+      ) {
+        changed = true;
+        return {
+          ...localJob,
+          enabled: false,
+          status: 'completed' as const,
+          executedAt,
+          lastError: undefined,
+        };
+      }
+    }
+
+    // 3. Daily schedule rolled forward on server
+    if (
+      srv &&
+      localJob.recurrence === 'daily' &&
+      srv.targetEpoch > localJob.targetEpoch + 60_000
+    ) {
+      changed = true;
+      return {
+        ...localJob,
+        enabled: true,
+        targetEpoch: srv.targetEpoch,
+        status: 'pending' as const,
+        lastError: undefined,
+        executedAt: srv.completedAt
+          ? new Date(srv.completedAt).toISOString()
+          : localJob.executedAt,
+      };
+    }
+
+    return localJob;
+  });
+
+  return { jobs: nextJobs, changed };
+}
+
 /**
  * Formats an epoch timestamp into local HH:MM string.
  */

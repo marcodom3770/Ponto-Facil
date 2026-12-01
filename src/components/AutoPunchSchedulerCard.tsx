@@ -305,10 +305,16 @@ export const AutoPunchSchedulerCard: React.FC<AutoPunchSchedulerCardProps> = ({
               config.scheduledJobs.map((job: ScheduledPunchJob) => {
                 const isTomorrow =
                   new Date(job.targetEpoch).toDateString() !== currentDate.toDateString();
+                const executedHHMM = job.executedAt
+                  ? new Date(job.executedAt).toLocaleTimeString('pt-BR', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })
+                  : job.targetTime;
                 const countdownText = job.enabled
                   ? formatScheduleCountdown(job.targetEpoch, nowEpoch)
                   : job.status === 'completed'
-                    ? 'Concluído'
+                    ? `Batido automaticamente às ${executedHHMM}`
                     : job.status === 'failed'
                       ? 'Falhou'
                       : 'Pausado';
@@ -376,7 +382,13 @@ export const AutoPunchSchedulerCard: React.FC<AutoPunchSchedulerCardProps> = ({
                         }`}
                       >
                         <Power className="w-3 h-3" />
-                        <span>{job.enabled ? 'Ativo' : 'Pausado'}</span>
+                        <span>
+                          {job.enabled
+                            ? 'Ativo'
+                            : job.status === 'completed'
+                              ? 'Reagendar'
+                              : 'Pausado'}
+                        </span>
                       </button>
 
                       <button

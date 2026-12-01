@@ -95,6 +95,7 @@ import {
   computeNextScheduledEpoch,
   isScheduledJobExpired,
   isValidCloudServerUrl,
+  reconcileScheduledJobsWithServer,
   reconcileServerExecutions,
   shouldTriggerAutoLunchReturn,
   shouldTriggerScheduledJob,
@@ -252,6 +253,7 @@ export default function App() {
     error?: string;
   }>({ activeCount: 0, backendAvailable: null, syncing: false });
   const processedCloudExecIdsRef = useRef<string[]>([]);
+  const initialCloudPullDoneRef = useRef<boolean>(false);
   const runningJobIdsRef = useRef<Set<string>>(new Set());
   const skipNextLunchPromptRef = useRef<boolean>(false);
   const activeScheduledJobRef = useRef<{
@@ -599,7 +601,10 @@ export default function App() {
   );
 
   const pullCloudExecutionStatus = useCallback(async () => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      initialCloudPullDoneRef.current = true;
+      return;
+    }
     try {
       const res = await fetch(
         buildCloudApiUrl('/api/auto-punch/status', autoPunchConfig.cloudServerUrl),
@@ -695,38 +700,16 @@ export default function App() {
         }
       }
 
-      if (Array.isArray(data.jobs)) {
-        const serverMap = new Map(data.jobs.map((j) => [j.jobId, j]));
+      const serverJobs = Array.isArray(data.jobs) ? data.jobs : [];
+      if (serverJobs.length > 0 || executions.length > 0) {
         setAutoPunchConfig((prev) => {
-          let changed = false;
-          const nextJobs = prev.scheduledJobs.map((localJob) => {
-            const srv = serverMap.get(localJob.id);
-            if (!srv) return localJob;
-            if (localJob.enabled && !srv.enabled && srv.completedAt) {
-              changed = true;
-              return {
-                ...localJob,
-                enabled: false,
-                status: 'completed' as const,
-                executedAt: new Date(srv.completedAt).toISOString(),
-              };
-            }
-            if (
-              localJob.recurrence === 'daily' &&
-              srv.targetEpoch > localJob.targetEpoch + 60_000
-            ) {
-              changed = true;
-              return {
-                ...localJob,
-                targetEpoch: srv.targetEpoch,
-                status: 'pending' as const,
-                executedAt: srv.completedAt ? new Date(srv.completedAt).toISOString() : localJob.executedAt,
-              };
-            }
-            return localJob;
-          });
-          if (!changed) return prev;
-          const updated = { ...prev, scheduledJobs: nextJobs };
+          const reconciledJobs = reconcileScheduledJobsWithServer(
+            prev.scheduledJobs,
+            serverJobs,
+            executions
+          );
+          if (!reconciledJobs.changed) return prev;
+          const updated = { ...prev, scheduledJobs: reconciledJobs.jobs };
           persistConfigPatch({ autoPunchConfig: updated });
           return updated;
         });
@@ -736,6 +719,8 @@ export default function App() {
         ...prev,
         backendAvailable: false,
       }));
+    } finally {
+      initialCloudPullDoneRef.current = true;
     }
   }, [
     usuario,
@@ -826,6 +811,7 @@ export default function App() {
     const handleOffline = () => setIsOnline(false);
     const handleOnline = () => {
       setIsOnline(true);
+      initialCloudPullDoneRef.current = false;
       void pullCloudExecutionStatus().then(() => syncAutoPunchToServer());
     };
     document.addEventListener('visibilitychange', handleResumeCheck);
@@ -1373,6 +1359,25 @@ export default function App() {
           skipLunchPrompt: skipPrompt,
           customNote,
         });
+        void fetch(
+          buildCloudApiUrl('/api/auto-punch/mark-executed', autoPunchConfig.cloudServerUrl),
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              usuario,
+              jobId: params.jobId,
+              nextTargetEpoch:
+                params.recurrence === 'daily' && params.targetTime
+                  ? computeNextScheduledEpoch(
+                      params.targetTime,
+                      now,
+                      formatLocalRawDate(now)
+                    ).targetEpoch
+                  : undefined,
+            }),
+          }
+        ).catch(() => undefined);
         showTimedToast(
           skipPrompt
             ? '🤖 Retorno automático do almoço (simulado) registrado!'
@@ -1528,6 +1533,10 @@ export default function App() {
       const now = Date.now();
       const online = typeof navigator === 'undefined' ? true : navigator.onLine;
 
+      // Wait for initial cloud status reconciliation when online so cloud-executed jobs
+      // are never prematurely marked failed or re-fired locally on reopen.
+      if (online && !initialCloudPullDoneRef.current) return;
+
       let expiredChanges = false;
       const checkedJobs = autoPunchConfig.scheduledJobs.map((job) => {
         if (isScheduledJobExpired(job, now)) {
@@ -1554,6 +1563,7 @@ export default function App() {
         const nextCfg = { ...autoPunchConfig, scheduledJobs: checkedJobs };
         setAutoPunchConfig(nextCfg);
         persistConfigPatch({ autoPunchConfig: nextCfg });
+        void syncAutoPunchToServer(nextCfg);
         return;
       }
 
@@ -1621,11 +1631,14 @@ export default function App() {
     pullCloudExecutionStatus,
   ]);
 
-  // Auto-sync schedules to cloud when credentials/config load
+  // Auto-sync schedules to cloud only after initial reconciliation and never for already-expired jobs
   useEffect(() => {
-    if (!isConfigured) return;
+    if (!isConfigured || !initialCloudPullDoneRef.current) return;
+    const now = Date.now();
     const hasSomethingToArm =
-      autoPunchConfig.scheduledJobs.some((j) => j.enabled) ||
+      autoPunchConfig.scheduledJobs.some(
+        (j) => j.enabled && j.status === 'pending' && !isScheduledJobExpired(j, now)
+      ) ||
       (lunchActive && autoPunchConfig.autoLunchReturnEnabled);
     if (hasSomethingToArm) {
       void syncAutoPunchToServer();

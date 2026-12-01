@@ -181,3 +181,53 @@ test('isValidCloudServerUrl and buildCloudApiUrl validate HTTPS/localhost and pr
     '/api/auto-punch/status'
   );
 });
+
+test('reconcileScheduledJobsWithServer recovers a job prematurely marked offline-failed when cloud executed it', async () => {
+  const { reconcileScheduledJobsWithServer } = await import('./auto-scheduler');
+  const targetEpoch = new Date('2026-12-01T16:35:00.000Z').getTime();
+
+  const localExpiredPrematurely: ScheduledPunchJob[] = [
+    {
+      id: 'sched-1335',
+      enabled: false,
+      targetTime: '13:35',
+      targetEpoch,
+      recurrence: 'once',
+      punchMode: 'simulado',
+      label: 'Saída',
+      status: 'failed',
+      lastError: 'Sem internet durante a janela de 5 min após o horário programado.',
+    },
+  ];
+
+  const serverJobs = [
+    {
+      jobId: 'sched-1335',
+      enabled: false,
+      targetEpoch,
+      completedAt: targetEpoch + 4000,
+    },
+  ];
+
+  const executions: ServerAutoPunchExecution[] = [
+    {
+      executionId: 'srv-1335',
+      jobId: 'sched-1335',
+      kind: 'scheduled',
+      executedAtIso: new Date(targetEpoch + 4000).toISOString(),
+      localTimeStr: '13:35:04',
+      localShortTime: '13:35',
+      localDateStr: '01 de dezembro de 2026 - ter',
+      localRawDate: '2026-12-01',
+      mode: 'simulado',
+      success: true,
+    },
+  ];
+
+  const result = reconcileScheduledJobsWithServer(localExpiredPrematurely, serverJobs, executions);
+  assert.equal(result.changed, true);
+  assert.equal(result.jobs[0].enabled, false);
+  assert.equal(result.jobs[0].status, 'completed');
+  assert.equal(result.jobs[0].lastError, undefined);
+  assert.equal(typeof result.jobs[0].executedAt, 'string');
+});
