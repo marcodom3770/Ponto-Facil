@@ -595,3 +595,29 @@ export function subscribeUserFirestoreData(params: {
     unsubJobs();
   };
 }
+
+export function formatFirebaseAuthErrorMessage(
+  err: unknown,
+  hostname?: string
+): string {
+  const code = (err as { code?: string })?.code || '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+
+  if (code === 'auth/unauthorized-domain' || msg.includes('auth/unauthorized-domain')) {
+    const host =
+      hostname ||
+      (typeof window !== 'undefined' && window.location?.hostname
+        ? window.location.hostname
+        : 'seu-dominio');
+    return `Domínio "${host}" ainda não autorizado no Firebase Authentication. No Firebase Console (Authentication → Configurações → Domínios autorizados), adicione "${host}".`;
+  }
+
+  if (code === 'auth/popup-blocked' || msg.includes('auth/popup-blocked')) {
+    return 'O navegador bloqueou a janela de login do Google. Permita pop-ups para este site e tente novamente.';
+  }
+
+  return err instanceof Error && err.message
+    ? err.message
+    : 'Não foi possível entrar com sua conta Google.';
+}
+

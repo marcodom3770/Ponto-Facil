@@ -4,6 +4,7 @@ import {
   buildPunchEntryFields,
   buildScheduledJobFields,
   buildUserSettingsUpdateFields,
+  formatFirebaseAuthErrorMessage,
   mergeRemoteJobsWithLocal,
   mergeRemotePunchesWithLocal,
   sanitizeFirestoreDocId,
@@ -149,4 +150,16 @@ test('mergeRemotePunchesWithLocal & mergeRemoteJobsWithLocal deduplicate without
   );
   assert.equal(mergedJobs.length, 1);
   assert.equal(mergedJobs[0].status, 'completed');
+});
+
+test('formatFirebaseAuthErrorMessage provides actionable Portuguese guidance for unauthorized-domain and popup-blocked', () => {
+  const unauthMsg = formatFirebaseAuthErrorMessage(
+    { code: 'auth/unauthorized-domain', message: 'Firebase: Error (auth/unauthorized-domain).' },
+    'ponto-facil-production-1572908a.up.railway.app'
+  );
+  assert.match(unauthMsg, /ponto-facil-production-1572908a\.up\.railway\.app/);
+  assert.match(unauthMsg, /Domínios autorizados/);
+
+  const popupMsg = formatFirebaseAuthErrorMessage({ code: 'auth/popup-blocked' });
+  assert.match(popupMsg, /pop-ups/i);
 });

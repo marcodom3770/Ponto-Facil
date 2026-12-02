@@ -91,6 +91,7 @@ import {
   deletePunchFromFirestore,
   deleteScheduledJobFromFirestore,
   ensureUserRootDocuments,
+  formatFirebaseAuthErrorMessage,
   mergeRemoteJobsWithLocal,
   mergeRemotePunchesWithLocal,
   sanitizeFirestoreDocId,
@@ -1494,9 +1495,7 @@ export default function App() {
         setFirebaseSyncStatus('idle');
         return;
       }
-      setFirebaseError(
-        err instanceof Error ? err.message : 'Não foi possível entrar com sua conta Google.'
-      );
+      setFirebaseError(formatFirebaseAuthErrorMessage(err));
       setFirebaseSyncStatus('error');
     }
   }, [showTimedToast]);
