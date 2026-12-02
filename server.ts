@@ -31,6 +31,10 @@ import {
   HOURLY_BANK_REMINDER_MS,
   projectClosedAppBankMinutes,
 } from './src/utils/overlay-status';
+import {
+  getStaticCacheControlHeader,
+  NO_STORE_CACHE_CONTROL,
+} from './src/utils/cache-policy';
 import type { ScheduledPunchMode, ScheduledPunchRecurrence, ServerAutoPunchExecution } from './src/utils/auto-scheduler';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2685,6 +2689,12 @@ async function startServer() {
 
   // ── Vite dev / produção estática ────────────────────────────────────────
   if (!isProduction) {
+    app.use((req, res, next) => {
+      if (req.path === '/sw.js' || req.path === '/manifest.json') {
+        res.setHeader('Cache-Control', NO_STORE_CACHE_CONTROL);
+      }
+      next();
+    });
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -2692,8 +2702,22 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders(res, filePath) {
+          const cacheControl = getStaticCacheControlHeader(filePath);
+          res.setHeader('Cache-Control', cacheControl);
+          if (cacheControl === NO_STORE_CACHE_CONTROL) {
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', NO_STORE_CACHE_CONTROL);
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
       res.sendFile(path.resolve(distPath, 'index.html'));
     });
   }

@@ -3,6 +3,8 @@
  */
 
 let swRegistration: ServiceWorkerRegistration | null = null;
+let swUpdateListenersAttached = false;
+let lastSwUpdateCheckAt = 0;
 
 export type MobileNotificationStatus = NotificationPermission | 'unsupported';
 
@@ -13,14 +15,49 @@ export function getMobileNotificationStatus(): MobileNotificationStatus {
   return Notification.permission;
 }
 
+function attachServiceWorkerUpdateListeners(reg: ServiceWorkerRegistration) {
+  if (swUpdateListenersAttached || typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+    return;
+  }
+  swUpdateListenersAttached = true;
+
+  const hadControllerAtBoot = Boolean(navigator.serviceWorker.controller);
+  let reloadingForUpdate = false;
+
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadControllerAtBoot || reloadingForUpdate) return;
+    reloadingForUpdate = true;
+    window.location.reload();
+  });
+
+  const triggerUpdateCheck = () => {
+    const now = Date.now();
+    if (now - lastSwUpdateCheckAt < 30_000) return;
+    lastSwUpdateCheckAt = now;
+    reg.update().catch(() => undefined);
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      triggerUpdateCheck();
+    }
+  });
+  window.addEventListener('focus', triggerUpdateCheck);
+}
+
 export async function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
     return null;
   }
 
   try {
-    const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    const reg = await navigator.serviceWorker.register('/sw.js', {
+      scope: '/',
+      updateViaCache: 'none',
+    });
     swRegistration = reg;
+    attachServiceWorkerUpdateListeners(reg);
+    reg.update().catch(() => undefined);
     try {
       const readyReg = await Promise.race([
         navigator.serviceWorker.ready,
@@ -42,7 +79,11 @@ export async function getSWRegistration(): Promise<ServiceWorkerRegistration | n
   if (swRegistration?.active) return swRegistration;
 
   try {
-    await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    const reg = await navigator.serviceWorker.register('/sw.js', {
+      scope: '/',
+      updateViaCache: 'none',
+    });
+    attachServiceWorkerUpdateListeners(reg);
     const readyReg = await Promise.race([
       navigator.serviceWorker.ready,
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),

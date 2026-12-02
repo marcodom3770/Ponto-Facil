@@ -5,12 +5,10 @@
  */
 
 const STATE_CACHE = 'pontofacil-state-v1';
-const SHELL_CACHE = 'pontofacil-shell-v2';
+const SHELL_CACHE = 'pontofacil-shell-v3';
 const STATE_KEY = '/__lunch_timer_state__.json';
 
 const PRECACHE_ASSETS = [
-  '/',
-  '/index.html',
   '/manifest.json',
   '/icon.svg',
   '/pwa-192x192.png',
@@ -447,10 +445,10 @@ self.addEventListener('fetch', (event) => {
 
     if (!isOfflineCacheableStaticPath(url.pathname)) return;
 
-    // Navigation requests: network-first, fallback to cached shell when offline
+    // Navigation requests: always fetch fresh HTML (no-store) so new deploys appear immediately, fallback to cached shell only when offline
     if (event.request.mode === 'navigate') {
       event.respondWith(
-        fetch(event.request)
+        fetch(new Request(event.request, { cache: 'no-store' }))
           .then((res) => {
             if (res && res.ok) {
               const copy = res.clone();
@@ -459,31 +457,45 @@ self.addEventListener('fetch', (event) => {
             return res;
           })
           .catch(async () => {
-            const cached = (await caches.match(event.request)) || (await caches.match('/index.html')) || (await caches.match('/'));
+            const cached =
+              (await caches.match(event.request)) ||
+              (await caches.match('/index.html')) ||
+              (await caches.match('/'));
             return cached || Response.error();
           })
       );
       return;
     }
 
-    // Built/static assets (/assets/*, *.png, *.svg, /manifest.json): stale-while-revalidate
-    if (
-      url.pathname.startsWith('/assets/') ||
-      /\.(png|svg|ico|webmanifest|json|css|js)$/i.test(url.pathname)
-    ) {
+    // Content-hashed Vite bundles (/assets/*): cache-first (safe because filename changes every build)
+    if (url.pathname.startsWith('/assets/')) {
       event.respondWith(
         caches.match(event.request).then((cached) => {
-          const networkFetch = fetch(event.request)
-            .then((res) => {
-              if (res && res.ok) {
-                const copy = res.clone();
-                caches.open(SHELL_CACHE).then((c) => c.put(event.request, copy)).catch(() => {});
-              }
-              return res;
-            })
-            .catch(() => cached);
-          return cached || networkFetch;
+          if (cached) return cached;
+          return fetch(event.request).then((res) => {
+            if (res && res.ok) {
+              const copy = res.clone();
+              caches.open(SHELL_CACHE).then((c) => c.put(event.request, copy)).catch(() => {});
+            }
+            return res;
+          });
         })
+      );
+      return;
+    }
+
+    // Non-hashed static files (manifest, icons, scripts): network-first with offline cache fallback
+    if (/\.(png|svg|ico|webmanifest|json|css|js)$/i.test(url.pathname)) {
+      event.respondWith(
+        fetch(event.request)
+          .then((res) => {
+            if (res && res.ok) {
+              const copy = res.clone();
+              caches.open(SHELL_CACHE).then((c) => c.put(event.request, copy)).catch(() => {});
+            }
+            return res;
+          })
+          .catch(() => caches.match(event.request))
       );
     }
   } catch {}
