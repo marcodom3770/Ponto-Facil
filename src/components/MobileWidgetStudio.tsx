@@ -35,6 +35,11 @@ import {
   getAndroidOverlayStatus,
   requestAndroidOverlayPermission,
 } from '../utils/service-worker-client';
+import {
+  LiveOverlaySnapshot,
+  OverlayReminderConfig,
+} from '../utils/overlay-status';
+import { formatCountdown } from '../utils/punch-rules';
 
 interface MobileWidgetStudioProps {
   todayPunches: PunchRecord[];
@@ -43,6 +48,11 @@ interface MobileWidgetStudioProps {
   privacyMode: boolean;
   widgetPinned: boolean;
   notificationPermission: MobileNotificationStatus;
+  overlaySnapshot: LiveOverlaySnapshot;
+  overlayConfig: OverlayReminderConfig;
+  hourlyRemainingSeconds: number;
+  onUpdateOverlayConfig: (patch: Partial<OverlayReminderConfig>) => void;
+  onTriggerHourlyBankReminderNow: () => void;
   onTogglePinWidget: (pinned: boolean) => Promise<void>;
   onForceSyncWidget: () => Promise<void>;
   onOpenFloatingMiniWidget: () => void;
@@ -58,6 +68,11 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
   privacyMode,
   widgetPinned,
   notificationPermission,
+  overlaySnapshot,
+  overlayConfig,
+  hourlyRemainingSeconds,
+  onUpdateOverlayConfig,
+  onTriggerHourlyBankReminderNow,
   onTogglePinWidget,
   onForceSyncWidget,
   onOpenFloatingMiniWidget,
@@ -213,6 +228,128 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
           </button>
         </div>
       )}
+
+      {/* Status Sobreposto & Lembretes em Tempo Real */}
+      <div className="pf-surface border pf-border-accent pf-card-radius p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider pf-text-accent">
+              <Layers className="w-4 h-4" />
+              <span>Status Sobreposto &amp; Lembretes em Tempo Real</span>
+            </div>
+            <p className="text-xs pf-text-muted mt-1">
+              Acompanhe volta do almoço, conclusão da carga horária do dia e lembrete a cada 1 hora do Banco de Horas atualizado ao vivo.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenFloatingMiniWidget}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 pf-btn-accent pf-control-radius text-xs font-extrabold cursor-pointer"
+            >
+              <PictureInPicture2 className="w-3.5 h-3.5" />
+              <span>Sobrepor Agora</span>
+            </button>
+            <button
+              type="button"
+              onClick={onTriggerHourlyBankReminderNow}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 pf-surface-muted border pf-border pf-control-radius text-xs font-bold hover:opacity-90 cursor-pointer"
+            >
+              <BellRing className="w-3.5 h-3.5 pf-text-accent" />
+              <span>Disparar Lembrete Agora</span>
+            </button>
+          </div>
+        </div>
+
+        {/* 3 Live Status Cards */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="pf-surface-muted border pf-border pf-control-radius p-3.5 space-y-1">
+            <div className="text-[10px] font-bold uppercase tracking-wider pf-text-muted">
+              Carga Horária do Dia
+            </div>
+            <div
+              className={`text-sm font-extrabold font-mono tabular-nums ${
+                overlaySnapshot.isWorkloadReached
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'pf-text-accent'
+              }`}
+            >
+              {overlaySnapshot.workloadPercent}% concluído
+            </div>
+            <div className="text-[11px] pf-text-secondary leading-snug">
+              {overlaySnapshot.workloadStatusText}
+            </div>
+          </div>
+
+          <div className="pf-surface-muted border pf-border pf-control-radius p-3.5 space-y-1">
+            <div className="text-[10px] font-bold uppercase tracking-wider pf-text-muted">
+              Volta do Almoço
+            </div>
+            <div className="text-sm font-extrabold font-mono tabular-nums">
+              {overlaySnapshot.lunchTargetTimeShort}
+            </div>
+            <div className="text-[11px] pf-text-secondary leading-snug">
+              {overlaySnapshot.lunchStatusText}
+            </div>
+          </div>
+
+          <div className="pf-surface-muted border pf-border pf-control-radius p-3.5 space-y-1">
+            <div className="text-[10px] font-bold uppercase tracking-wider pf-text-muted">
+              Banco de Horas (Tempo Real)
+            </div>
+            <div
+              className={`text-sm font-extrabold font-mono tabular-nums ${
+                overlaySnapshot.liveBankTotalMinutes >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-500'
+              }`}
+            >
+              {overlaySnapshot.liveBankFormatted}
+            </div>
+            <div className="text-[11px] pf-text-secondary leading-snug">
+              Hoje: {overlaySnapshot.todayDeltaFormatted}
+              {overlayConfig.hourlyBankReminderEnabled && hourlyRemainingSeconds > 0
+                ? ` · Próx lembrete em ${formatCountdown(hourlyRemainingSeconds)}`
+                : ''}
+            </div>
+          </div>
+        </div>
+
+        {/* Toggles for Overlay + Alerts */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
+          <label className="pf-surface-muted border pf-border pf-control-radius px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer text-xs">
+            <span className="font-semibold">Sobreposição ao vivo (APK / PiP)</span>
+            <input
+              type="checkbox"
+              checked={overlayConfig.autoOpenOverlay}
+              onChange={(e) => onUpdateOverlayConfig({ autoOpenOverlay: e.target.checked })}
+              className="accent-[var(--pf-accent)] w-4 h-4 cursor-pointer"
+            />
+          </label>
+
+          <label className="pf-surface-muted border pf-border pf-control-radius px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer text-xs">
+            <span className="font-semibold">Aviso ao concluir carga diária</span>
+            <input
+              type="checkbox"
+              checked={overlayConfig.workloadAlertEnabled}
+              onChange={(e) => onUpdateOverlayConfig({ workloadAlertEnabled: e.target.checked })}
+              className="accent-[var(--pf-accent)] w-4 h-4 cursor-pointer"
+            />
+          </label>
+
+          <label className="pf-surface-muted border pf-border pf-control-radius px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer text-xs">
+            <span className="font-semibold">Lembrete Banco de Horas (1h)</span>
+            <input
+              type="checkbox"
+              checked={overlayConfig.hourlyBankReminderEnabled}
+              onChange={(e) =>
+                onUpdateOverlayConfig({ hourlyBankReminderEnabled: e.target.checked })
+              }
+              className="accent-[var(--pf-accent)] w-4 h-4 cursor-pointer"
+            />
+          </label>
+        </div>
+      </div>
 
       {/* Main 2-Column Bento: Interactive Phone Preview + Activation & Platform Guide */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

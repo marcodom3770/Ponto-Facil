@@ -282,6 +282,17 @@ export interface PontoFacilAndroidBridge {
   requestOverlayPermission?: () => void;
   scheduleLunchAlarm?: (targetEpochMs: number, expectedEndStr: string) => void;
   cancelLunchAlarm?: () => void;
+  startOrUpdateOverlayStatus?: (
+    workloadText: string,
+    lunchText: string,
+    bankText: string,
+    workloadReached: boolean
+  ) => void;
+  stopOverlayStatus?: () => void;
+  scheduleWorkloadAlarm?: (targetEpochMs: number, summaryText: string) => void;
+  cancelWorkloadAlarm?: () => void;
+  scheduleHourlyBankReminder?: (nextEpochMs: number, bankText: string) => void;
+  cancelHourlyBankReminder?: () => void;
 }
 
 function getAndroidBridge(): PontoFacilAndroidBridge | null {
@@ -353,6 +364,100 @@ export function cancelAndroidNativeLunchAlarm(): boolean {
   if (bridge && typeof bridge.cancelLunchAlarm === 'function') {
     try {
       bridge.cancelLunchAlarm();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function syncAndroidOverlayStatus(params: {
+  workloadText: string;
+  lunchText: string;
+  bankText: string;
+  workloadReached: boolean;
+}): boolean {
+  const bridge = getAndroidBridge();
+  if (bridge && typeof bridge.startOrUpdateOverlayStatus === 'function') {
+    try {
+      bridge.startOrUpdateOverlayStatus(
+        params.workloadText,
+        params.lunchText,
+        params.bankText,
+        params.workloadReached
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function stopAndroidOverlayStatus(): boolean {
+  const bridge = getAndroidBridge();
+  if (bridge && typeof bridge.stopOverlayStatus === 'function') {
+    try {
+      bridge.stopOverlayStatus();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function scheduleAndroidNativeWorkloadAlarm(
+  targetEpochMs: number,
+  summaryText: string
+): boolean {
+  const bridge = getAndroidBridge();
+  if (bridge && typeof bridge.scheduleWorkloadAlarm === 'function') {
+    try {
+      bridge.scheduleWorkloadAlarm(targetEpochMs, summaryText);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function cancelAndroidNativeWorkloadAlarm(): boolean {
+  const bridge = getAndroidBridge();
+  if (bridge && typeof bridge.cancelWorkloadAlarm === 'function') {
+    try {
+      bridge.cancelWorkloadAlarm();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function scheduleAndroidNativeHourlyBankReminder(
+  nextEpochMs: number,
+  bankText: string
+): boolean {
+  const bridge = getAndroidBridge();
+  if (bridge && typeof bridge.scheduleHourlyBankReminder === 'function') {
+    try {
+      bridge.scheduleHourlyBankReminder(nextEpochMs, bankText);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function cancelAndroidNativeHourlyBankReminder(): boolean {
+  const bridge = getAndroidBridge();
+  if (bridge && typeof bridge.cancelHourlyBankReminder === 'function') {
+    try {
+      bridge.cancelHourlyBankReminder();
       return true;
     } catch {
       return false;
@@ -625,4 +730,110 @@ export async function clearMobileTodayWidget(): Promise<void> {
     } catch {}
   }
 }
+
+export async function fireMobileWorkloadReachedNotification(
+  title: string,
+  body: string
+): Promise<boolean> {
+  if (typeof window === 'undefined' || !('Notification' in window)) return false;
+  if (Notification.permission !== 'granted') return false;
+
+  const reg = await getSWRegistration();
+  if (reg?.active) {
+    reg.active.postMessage({ type: 'SHOW_WORKLOAD_REACHED', title, body });
+    return true;
+  }
+  if (reg && typeof reg.showNotification === 'function') {
+    try {
+      await reg.showNotification(title, {
+        body,
+        icon: '/pwa-192x192.png',
+        badge: '/icon.svg',
+        tag: 'ponto-workload-reached',
+        renotify: true,
+        requireInteraction: true,
+        vibrate: [250, 120, 350, 120, 450],
+        data: { action: 'bater_ponto', url: '/?action=bater_ponto' },
+      } as NotificationOptions);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function fireMobileHourlyBankReminder(
+  title: string,
+  body: string
+): Promise<boolean> {
+  if (typeof window === 'undefined' || !('Notification' in window)) return false;
+  if (Notification.permission !== 'granted') return false;
+
+  const reg = await getSWRegistration();
+  if (reg?.active) {
+    reg.active.postMessage({ type: 'SHOW_HOURLY_BANK_REMINDER', title, body });
+    return true;
+  }
+  if (reg && typeof reg.showNotification === 'function') {
+    try {
+      await reg.showNotification(title, {
+        body,
+        icon: '/pwa-192x192.png',
+        badge: '/icon.svg',
+        tag: 'ponto-hourly-bank',
+        renotify: true,
+        requireInteraction: false,
+        vibrate: [160, 80, 160],
+        data: { action: 'abrir_banco', url: '/?tab=banco' },
+      } as NotificationOptions);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function scheduleServerStatusReminders(params: {
+  workloadAlertEnabled: boolean;
+  workloadTargetEpoch: number | null;
+  expectedMinutesToday: number;
+  workedMinutesAtSync: number;
+  hourlyBankEnabled: boolean;
+  nextHourlyEpoch: number | null;
+  liveBankAtSyncMinutes: number;
+  shiftActiveNow: boolean;
+  syncedAtEpoch: number;
+}): Promise<boolean> {
+  const resSub = await ensureWebPushSubscription(false);
+  if (!resSub.ok || !resSub.subscription) return false;
+  try {
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Sao_Paulo';
+    const res = await fetch('/api/push/schedule-reminders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        subscription: resSub.subscription,
+        ...params,
+        timeZone,
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function cancelServerStatusReminders(): Promise<void> {
+  try {
+    const existing = await getExistingWebPushSubscription();
+    await fetch('/api/push/cancel-reminders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint: existing?.endpoint || '' }),
+    });
+  } catch {}
+}
+
 

@@ -567,6 +567,54 @@ self.addEventListener('push', (event) => {
         return;
       }
 
+      if (pushType === 'workload_reached') {
+        await self.registration.showNotification(
+          data.title || '✅ Carga Horária do Dia Concluída!',
+          {
+            body:
+              data.body ||
+              'Você atingiu 100% da sua carga horária prevista para hoje!',
+            icon: '/pwa-192x192.png',
+            badge: '/icon.svg',
+            tag: 'ponto-workload-reached',
+            renotify: true,
+            requireInteraction: true,
+            silent: false,
+            vibrate: [250, 120, 350, 120, 450],
+            data: { action: 'bater_ponto', url: '/?action=bater_ponto' },
+            actions: [
+              { action: 'bater_ponto', title: '▶️ Bater Saída' },
+              { action: 'abrir_banco', title: 'Ver Banco' },
+            ],
+          }
+        );
+        return;
+      }
+
+      if (pushType === 'hourly_bank') {
+        await self.registration.showNotification(
+          data.title || '⏱️ Banco de Horas Atualizado (1h)',
+          {
+            body:
+              data.body ||
+              'Confira seu saldo atualizado do Banco de Horas em tempo real.',
+            icon: '/pwa-192x192.png',
+            badge: '/icon.svg',
+            tag: 'ponto-hourly-bank',
+            renotify: true,
+            requireInteraction: false,
+            silent: false,
+            vibrate: [160, 80, 160],
+            data: { action: 'abrir_banco', url: '/?tab=banco' },
+            actions: [
+              { action: 'abrir_banco', title: 'Ver Banco de Horas' },
+              { action: 'abrir', title: 'Abrir App' },
+            ],
+          }
+        );
+        return;
+      }
+
       if (pushType === 'test') {
         await self.registration.showNotification(
           data.title || '🔔 Push Real (App Fechado) — PontoFácil',
@@ -673,6 +721,42 @@ self.addEventListener('message', (event) => {
     event.waitUntil(syncTodayPunchWidget(data.payload, Boolean(data.pinned)));
   } else if (data.type === 'CLEAR_WIDGET_PUNCHES') {
     event.waitUntil(clearTodayPunchWidget());
+  } else if (data.type === 'SHOW_WORKLOAD_REACHED') {
+    event.waitUntil(
+      self.registration.showNotification(data.title || '✅ Carga Horária do Dia Concluída!', {
+        body: data.body || 'Sua jornada diária prevista foi concluída.',
+        icon: '/pwa-192x192.png',
+        badge: '/icon.svg',
+        tag: 'ponto-workload-reached',
+        renotify: true,
+        requireInteraction: true,
+        silent: false,
+        vibrate: [250, 120, 350, 120, 450],
+        data: { action: 'bater_ponto', url: '/?action=bater_ponto' },
+        actions: [
+          { action: 'bater_ponto', title: '▶️ Bater Saída' },
+          { action: 'abrir_banco', title: 'Ver Banco' },
+        ],
+      })
+    );
+  } else if (data.type === 'SHOW_HOURLY_BANK_REMINDER') {
+    event.waitUntil(
+      self.registration.showNotification(data.title || '⏱️ Banco de Horas Agora', {
+        body: data.body || 'Lembrete de 1 hora do seu saldo atual.',
+        icon: '/pwa-192x192.png',
+        badge: '/icon.svg',
+        tag: 'ponto-hourly-bank',
+        renotify: true,
+        requireInteraction: false,
+        silent: false,
+        vibrate: [160, 80, 160],
+        data: { action: 'abrir_banco', url: '/?tab=banco' },
+        actions: [
+          { action: 'abrir_banco', title: 'Ver Banco de Horas' },
+          { action: 'abrir', title: 'Abrir App' },
+        ],
+      })
+    );
   } else if (data.type === 'TEST_NOTIFICATION') {
     event.waitUntil(
       self.registration.showNotification('🔔 PontoFácil Pernambucanas', {
@@ -745,7 +829,9 @@ self.addEventListener('notificationclick', (event) => {
       ? '/?action=bater_ponto'
       : action === 'abrir_widget'
         ? '/?tab=widget'
-        : '/';
+        : action === 'abrir_banco'
+          ? '/?tab=banco'
+          : '/';
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {

@@ -61,7 +61,7 @@ export const PersistentLunchNotification: React.FC<PersistentLunchNotificationPr
 
   return (
     <div
-      className={`fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-40 max-w-sm w-[calc(100vw-2rem)] sm:w-full pf-surface border-2 rounded-2xl shadow-2xl p-4 backdrop-blur-md animate-in slide-in-from-bottom-5 duration-300 transition-colors ${
+      className={`fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-40 max-w-sm w-[calc(100vw-2rem)] sm:w-full pf-surface-solid border-2 rounded-2xl shadow-2xl p-4 animate-in slide-in-from-bottom-5 ${
         isPreAlertActive
           ? 'border-amber-500 ring-2 ring-amber-400/40'
           : 'pf-border-accent-solid'

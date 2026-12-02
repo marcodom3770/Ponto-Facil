@@ -30,6 +30,7 @@ import {
   formatTime,
   formatShortTime,
   formatDateBrazilian,
+  formatCountdown,
   calculateRemainingSeconds,
   calculateZeroSecondLunchTarget,
   DEFAULT_LUNCH_MINUTES,
@@ -83,6 +84,22 @@ import { VisualStudioPanel } from './components/VisualStudioPanel';
 import { TestResultModal } from './components/TestResultModal';
 import { PortalInteractiveModal } from './components/PortalInteractiveModal';
 import { AutoPunchSchedulerCard } from './components/AutoPunchSchedulerCard';
+import { FirebaseSyncCard } from './components/FirebaseSyncCard';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import { auth, signInWithGooglePopup, signOutFirebase } from './firebase';
+import {
+  deletePunchFromFirestore,
+  deleteScheduledJobFromFirestore,
+  ensureUserRootDocuments,
+  mergeRemoteJobsWithLocal,
+  mergeRemotePunchesWithLocal,
+  sanitizeFirestoreDocId,
+  subscribeUserFirestoreData,
+  syncPunchesBatchToFirestore,
+  syncSettingsToFirestore,
+  upsertPunchToFirestore,
+  upsertScheduledJobToFirestore,
+} from './utils/firebase-sync';
 import {
   AutoPunchConfig,
   DEFAULT_AUTO_PUNCH_CONFIG,
@@ -101,6 +118,12 @@ import {
   shouldTriggerScheduledJob,
 } from './utils/auto-scheduler';
 import {
+  OverlayReminderConfig,
+  DEFAULT_OVERLAY_REMINDER_CONFIG,
+  calculateLiveOverlaySnapshot,
+  evaluateOverlayReminderTriggers,
+} from './utils/overlay-status';
+import {
   registerServiceWorker,
   startMobileLunchNotification,
   clearMobileLunchNotification,
@@ -116,6 +139,16 @@ import {
   cancelServerLunchPush,
   scheduleAndroidNativeLunchAlarm,
   cancelAndroidNativeLunchAlarm,
+  syncAndroidOverlayStatus,
+  stopAndroidOverlayStatus,
+  scheduleAndroidNativeWorkloadAlarm,
+  cancelAndroidNativeWorkloadAlarm,
+  scheduleAndroidNativeHourlyBankReminder,
+  cancelAndroidNativeHourlyBankReminder,
+  fireMobileWorkloadReachedNotification,
+  fireMobileHourlyBankReminder,
+  scheduleServerStatusReminders,
+  cancelServerStatusReminders,
   MobileNotificationStatus,
 } from './utils/service-worker-client';
 
@@ -240,8 +273,11 @@ export default function App() {
     getMobileNotificationStatus()
   );
 
-  // Scheduled Auto-Punch & Optional Auto-Lunch-Return State
+  // Scheduled Auto-Punch, Optional Auto-Lunch-Return & Live Overlay Reminders State
   const [autoPunchConfig, setAutoPunchConfig] = useState<AutoPunchConfig>(DEFAULT_AUTO_PUNCH_CONFIG);
+  const [overlayReminderConfig, setOverlayReminderConfig] = useState<OverlayReminderConfig>(
+    DEFAULT_OVERLAY_REMINDER_CONFIG
+  );
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -253,7 +289,9 @@ export default function App() {
     error?: string;
   }>({ activeCount: 0, backendAvailable: null, syncing: false });
   const processedCloudExecIdsRef = useRef<string[]>([]);
+  const lastPunchSuccessEpochRef = useRef<number>(0);
   const initialCloudPullDoneRef = useRef<boolean>(false);
+  const expiredLunchOnMountRef = useRef<{ duration: number; targetEpoch: number } | null>(null);
   const runningJobIdsRef = useRef<Set<string>>(new Set());
   const skipNextLunchPromptRef = useRef<boolean>(false);
   const activeScheduledJobRef = useRef<{
@@ -264,6 +302,20 @@ export default function App() {
   const autoLunchReturnInFlightRef = useRef<boolean>(false);
   const punchesRef = useRef<PunchRecord[]>([]);
   punchesRef.current = punches;
+
+  // Firebase Auth & Real-Time Firestore Sync State
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState<boolean>(false);
+  const [firebaseSyncStatus, setFirebaseSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [firebaseLastSyncAt, setFirebaseLastSyncAt] = useState<number | null>(null);
+  const [firebaseError, setFirebaseError] = useState<string | null>(null);
+  const [firestoreAsyncError, setFirestoreAsyncError] = useState<Error | null>(null);
+  const remotePunchIdsRef = useRef<Set<string>>(new Set());
+  const remoteJobIdsRef = useRef<Set<string>>(new Set());
+  const applyingRemoteFirestoreRef = useRef<boolean>(false);
+  if (firestoreAsyncError) {
+    throw firestoreAsyncError;
+  }
 
   // Execution Mode State (100% preserved)
   const [humanMode, setHumanMode] = useState<boolean>(() => {
@@ -359,6 +411,12 @@ export default function App() {
             scheduledJobs: Array.isArray(parsedCfg.autoPunchConfig.scheduledJobs)
               ? parsedCfg.autoPunchConfig.scheduledJobs
               : [],
+          });
+        }
+        if (parsedCfg.overlayReminderConfig) {
+          setOverlayReminderConfig({
+            ...DEFAULT_OVERLAY_REMINDER_CONFIG,
+            ...parsedCfg.overlayReminderConfig,
           });
         }
         if (Array.isArray(parsedCfg.processedCloudExecIds)) {
@@ -458,12 +516,9 @@ export default function App() {
             );
           }
         } else {
-          setLunchActive(false);
-          setLunchTargetEpoch(null);
-          setShowAlarmModal(true);
-          startAlarmLoop(alarmSoundId);
-          fireMobileAlarmNotificationNow(duration);
-          localStorage.removeItem(STORAGE_KEYS.ACTIVE_LUNCH);
+          // Defer final expired-lunch action until cloud execution status is checked so we know
+          // whether the 24h cloud server already executed `lunch_return` while the app was closed.
+          expiredLunchOnMountRef.current = { duration, targetEpoch };
         }
       }
     } catch (e) {
@@ -600,9 +655,42 @@ export default function App() {
     ]
   );
 
+  const executeAutoLunchReturnRef = useRef<() => Promise<void>>(async () => {});
+
   const pullCloudExecutionStatus = useCallback(async () => {
+    const resolvePendingExpiredMountLunch = (executions: ServerAutoPunchExecution[] = []) => {
+      const pending = expiredLunchOnMountRef.current;
+      if (!pending) return;
+      expiredLunchOnMountRef.current = null;
+
+      localStorage.removeItem(STORAGE_KEYS.ACTIVE_LUNCH);
+      setLunchActive(false);
+      setLunchTargetEpoch(null);
+
+      const lunchDone = executions.find(
+        (ex) =>
+          ex.kind === 'lunch_return' &&
+          ex.success &&
+          Math.abs(new Date(ex.executedAtIso).getTime() - pending.targetEpoch) < 15 * 60 * 1000
+      );
+      if (lunchDone) return;
+
+      const elapsedMs = Date.now() - pending.targetEpoch;
+      if (autoPunchConfig.autoLunchReturnEnabled && elapsedMs >= 0 && elapsedMs <= 15 * 60 * 1000) {
+        if (!autoLunchReturnInFlightRef.current) {
+          void executeAutoLunchReturnRef.current();
+        }
+        return;
+      }
+
+      setShowAlarmModal(true);
+      startAlarmLoop(alarmSoundId);
+      fireMobileAlarmNotificationNow(pending.duration);
+    };
+
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       initialCloudPullDoneRef.current = true;
+      resolvePendingExpiredMountLunch([]);
       return;
     }
     try {
@@ -624,6 +712,7 @@ export default function App() {
               ? 'Este endereço não possui servidor Node 24h ativo (ex: GitHub Pages estático).'
               : prev.error,
         }));
+        resolvePendingExpiredMountLunch([]);
         return;
       }
       const data = (await res.json()) as {
@@ -642,6 +731,7 @@ export default function App() {
       const hasNodeBackend = Boolean(data.ok && (data.serverMode === 'node-24h' || data.cloudBackupActive));
       if (!hasNodeBackend) {
         setCloudSyncInfo((prev) => ({ ...prev, backendAvailable: false }));
+        resolvePendingExpiredMountLunch([]);
         return;
       }
 
@@ -657,10 +747,14 @@ export default function App() {
         error: undefined,
       }));
 
-      if (!usuario) return;
+      if (!usuario) {
+        resolvePendingExpiredMountLunch([]);
+        return;
+      }
 
       const executions = Array.isArray(data.executions) ? data.executions : [];
       if (executions.length > 0) {
+        const prevProcessed = new Set(processedCloudExecIdsRef.current);
         const reconciled = reconcileServerExecutions(
           punchesRef.current,
           executions,
@@ -671,12 +765,32 @@ export default function App() {
           persistConfigPatch({ processedCloudExecIds: processedCloudExecIdsRef.current });
         }
         if (reconciled.newlyAdded.length > 0) {
+          lastPunchSuccessEpochRef.current = Math.max(lastPunchSuccessEpochRef.current, Date.now());
+          setPunchError(null);
           setPunches(reconciled.punches);
           localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(reconciled.punches));
           playPunchSuccessSound();
           const latest = reconciled.newlyAdded[0];
           showTimedToast(
             `☁️ Ponto automático registrado pela nuvem às ${latest.shortTime || latest.time}!`
+          );
+        }
+
+        // Surface new cloud automation failures (e.g., wrong password or portal lockout)
+        // only when no newer successful punch has happened since that execution.
+        const recentFailure = executions.find((ex) => {
+          if (ex.success || prevProcessed.has(ex.executionId)) return false;
+          const exTime = new Date(ex.executedAtIso).getTime();
+          return (
+            Number.isFinite(exTime) &&
+            Date.now() - exTime < 30 * 60 * 1000 &&
+            exTime > lastPunchSuccessEpochRef.current
+          );
+        });
+        if (recentFailure) {
+          setPunchError(
+            recentFailure.error ||
+              'Falha na execução automática em 2º plano / nuvem. Verifique login e senha.'
           );
         }
 
@@ -700,6 +814,8 @@ export default function App() {
         }
       }
 
+      resolvePendingExpiredMountLunch(executions);
+
       const serverJobs = Array.isArray(data.jobs) ? data.jobs : [];
       if (serverJobs.length > 0 || executions.length > 0) {
         setAutoPunchConfig((prev) => {
@@ -719,19 +835,20 @@ export default function App() {
         ...prev,
         backendAvailable: false,
       }));
+      resolvePendingExpiredMountLunch([]);
     } finally {
       initialCloudPullDoneRef.current = true;
     }
   }, [
     usuario,
     autoPunchConfig.cloudServerUrl,
+    autoPunchConfig.autoLunchReturnEnabled,
+    alarmSoundId,
     lunchActive,
     lunchTargetEpoch,
     persistConfigPatch,
     showTimedToast,
   ]);
-
-  const executeAutoLunchReturnRef = useRef<() => Promise<void>>(async () => {});
 
   const triggerLunchCompletedAlarm = useCallback(
     (durationMins: number) => {
@@ -836,25 +953,240 @@ export default function App() {
     syncAutoPunchToServer,
   ]);
 
-  // Sync live daily punch widget whenever today's punches / widgetPinned / privacyMode change
+  const overlaySnapshot = useMemo(
+    () =>
+      calculateLiveOverlaySnapshot({
+        punches,
+        todayPunches,
+        schedule: workSchedule,
+        baseline: bancoBaseline,
+        nowDate: currentDate,
+        lunchActive,
+        lunchStartEpoch,
+        lunchTargetEpoch,
+        lunchDurationMinutes,
+        expectedLunchEndStr: expectedEndTimeStr,
+        privacyMode,
+      }),
+    [
+      punches,
+      todayPunches,
+      workSchedule,
+      bancoBaseline,
+      currentDate,
+      lunchActive,
+      lunchStartEpoch,
+      lunchTargetEpoch,
+      lunchDurationMinutes,
+      expectedEndTimeStr,
+      privacyMode,
+    ]
+  );
+
+  const overlayEval = useMemo(
+    () =>
+      evaluateOverlayReminderTriggers({
+        snapshot: overlaySnapshot,
+        config: overlayReminderConfig,
+        nowMs: currentDate.getTime(),
+        todayRaw: todayRawStr,
+      }),
+    [overlaySnapshot, overlayReminderConfig, currentDate, todayRawStr]
+  );
+
+  const handleUpdateOverlayConfig = useCallback(
+    (patch: Partial<OverlayReminderConfig>) => {
+      setOverlayReminderConfig((prev) => {
+        const next = { ...prev, ...patch };
+        persistConfigPatch({ overlayReminderConfig: next });
+        return next;
+      });
+    },
+    [persistConfigPatch]
+  );
+
+  const handleTriggerHourlyBankReminderNow = useCallback(() => {
+    unlockAudioEngine();
+    const nowMs = Date.now();
+    handleUpdateOverlayConfig({ lastHourlyBankReminderEpoch: nowMs });
+    const title = `⏱️ Banco de Horas Agora: ${overlaySnapshot.liveBankFormatted}`;
+    const body = `${overlaySnapshot.workloadStatusText} • Hoje: ${overlaySnapshot.todayDeltaFormatted}`;
+    showTimedToast(`${title} (${overlaySnapshot.workloadStatusText})`);
+    playPunchSuccessSound();
+    void fireMobileHourlyBankReminder(title, body);
+    triggerSystemNotification(title, body);
+  }, [handleUpdateOverlayConfig, overlaySnapshot, showTimedToast]);
+
+  // Evaluate workload completion + 1-hour Banco de Horas triggers automatically
+  useEffect(() => {
+    const nowMs = currentDate.getTime();
+    if (overlayEval.shouldInitializeHourlyAnchor) {
+      handleUpdateOverlayConfig({ lastHourlyBankReminderEpoch: nowMs });
+      return;
+    }
+
+    if (overlayEval.shouldFireWorkloadAlert) {
+      handleUpdateOverlayConfig({ lastWorkloadAlertDateRaw: todayRawStr });
+      const title = '✅ Carga Horária do Dia Concluída!';
+      const body = `Você completou sua carga diária (${overlaySnapshot.workloadStatusText}). Banco atual: ${overlaySnapshot.liveBankFormatted}.`;
+      showTimedToast(`✅ Carga horária de hoje 100% atingida! Banco: ${overlaySnapshot.liveBankFormatted}`);
+      playPunchSuccessSound();
+      void fireMobileWorkloadReachedNotification(title, body);
+      triggerSystemNotification(title, body);
+      if (overlayReminderConfig.autoOpenOverlay && typeof window !== 'undefined') {
+        setShowFloatingMiniWidget(true);
+      }
+    }
+
+    if (overlayEval.shouldFireHourlyBankAlert) {
+      handleUpdateOverlayConfig({ lastHourlyBankReminderEpoch: nowMs });
+      const title = `⏱️ Banco de Horas Agora: ${overlaySnapshot.liveBankFormatted}`;
+      const body = `Carga: ${overlaySnapshot.workloadStatusText} • Almoço: ${overlaySnapshot.lunchStatusText} • Hoje: ${overlaySnapshot.todayDeltaFormatted}`;
+      showTimedToast(`${title} • Carga: ${overlaySnapshot.workloadPercent}%`);
+      void fireMobileHourlyBankReminder(title, body);
+      triggerSystemNotification(title, body);
+    }
+  }, [
+    currentDate,
+    todayRawStr,
+    overlayEval,
+    overlaySnapshot,
+    overlayReminderConfig.autoOpenOverlay,
+    handleUpdateOverlayConfig,
+    showTimedToast,
+  ]);
+
+  // Sync live status to Android native OverlayStatusService & AlarmManager receivers
+  useEffect(() => {
+    if (overlayReminderConfig.autoOpenOverlay) {
+      syncAndroidOverlayStatus({
+        workloadText: `Carga: ${overlaySnapshot.workloadStatusText}`,
+        lunchText: `Almoço: ${overlaySnapshot.lunchStatusText}`,
+        bankText: `Banco: ${overlaySnapshot.liveBankFormatted} (${overlaySnapshot.todayDeltaFormatted})`,
+        workloadReached: overlaySnapshot.isWorkloadReached,
+      });
+    } else {
+      stopAndroidOverlayStatus();
+    }
+
+    if (overlayReminderConfig.workloadAlertEnabled && overlaySnapshot.workloadTargetEpoch) {
+      scheduleAndroidNativeWorkloadAlarm(
+        overlaySnapshot.workloadTargetEpoch,
+        `Carga diária concluída! Banco atual: ${overlaySnapshot.liveBankFormatted}`
+      );
+    } else {
+      cancelAndroidNativeWorkloadAlarm();
+    }
+
+    if (overlayReminderConfig.hourlyBankReminderEnabled && overlayEval.nextHourlyReminderEpoch) {
+      scheduleAndroidNativeHourlyBankReminder(
+        overlayEval.nextHourlyReminderEpoch,
+        `Banco atual: ${overlaySnapshot.liveBankFormatted} · ${overlaySnapshot.workloadStatusText}`
+      );
+    } else {
+      cancelAndroidNativeHourlyBankReminder();
+    }
+  }, [
+    overlayReminderConfig.autoOpenOverlay,
+    overlayReminderConfig.workloadAlertEnabled,
+    overlayReminderConfig.hourlyBankReminderEnabled,
+    overlaySnapshot.workloadStatusText,
+    overlaySnapshot.lunchStatusText,
+    overlaySnapshot.liveBankFormatted,
+    overlaySnapshot.todayDeltaFormatted,
+    overlaySnapshot.isWorkloadReached,
+    overlaySnapshot.workloadTargetEpoch,
+    overlayEval.nextHourlyReminderEpoch,
+  ]);
+
+  // Schedule server Web Push reminders on state transitions (minute-level / config changes)
+  const lastServerRemSyncKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!isConfigured) return;
+    if (!overlayReminderConfig.workloadAlertEnabled && !overlayReminderConfig.hourlyBankReminderEnabled) {
+      if (lastServerRemSyncKeyRef.current !== 'off') {
+        lastServerRemSyncKeyRef.current = 'off';
+        void cancelServerStatusReminders();
+      }
+      return;
+    }
+
+    const syncKey = [
+      overlayReminderConfig.workloadAlertEnabled,
+      overlaySnapshot.workloadTargetEpoch ?? 0,
+      overlayReminderConfig.hourlyBankReminderEnabled,
+      overlayEval.nextHourlyReminderEpoch ?? 0,
+      overlaySnapshot.shiftActiveNow,
+      todayPunches.length,
+    ].join('|');
+
+    if (syncKey === lastServerRemSyncKeyRef.current) return;
+    lastServerRemSyncKeyRef.current = syncKey;
+
+    void scheduleServerStatusReminders({
+      workloadAlertEnabled: overlayReminderConfig.workloadAlertEnabled,
+      workloadTargetEpoch: overlaySnapshot.workloadTargetEpoch,
+      expectedMinutesToday: overlaySnapshot.expectedMinutes,
+      workedMinutesAtSync: overlaySnapshot.workedMinutes,
+      hourlyBankEnabled: overlayReminderConfig.hourlyBankReminderEnabled,
+      nextHourlyEpoch: overlayEval.nextHourlyReminderEpoch,
+      liveBankAtSyncMinutes: overlaySnapshot.liveBankTotalMinutes,
+      shiftActiveNow: overlaySnapshot.shiftActiveNow,
+      syncedAtEpoch: Date.now(),
+    });
+  }, [
+    isConfigured,
+    todayPunches.length,
+    overlayReminderConfig.workloadAlertEnabled,
+    overlayReminderConfig.hourlyBankReminderEnabled,
+    overlaySnapshot.workloadTargetEpoch,
+    overlaySnapshot.expectedMinutes,
+    overlaySnapshot.workedMinutes,
+    overlaySnapshot.liveBankTotalMinutes,
+    overlaySnapshot.shiftActiveNow,
+    overlayEval.nextHourlyReminderEpoch,
+  ]);
+
+  // Sync live daily punch widget + Document PiP window cleanly via textContent (no raw HTML injection)
   useEffect(() => {
     const payload = buildWidgetPayload(todayPunches, workSchedule, currentDate, privacyMode);
     if (widgetPinned) {
-      syncMobileTodayWidget(payload, true);
+      syncMobileTodayWidget(
+        {
+          ...payload,
+          notificationTitle: overlaySnapshot.summaryNotificationTitle,
+          notificationBody: overlaySnapshot.summaryNotificationBody,
+        },
+        true
+      );
     } else {
       syncMobileTodayWidget(payload, false);
     }
-    // Keep Document PiP updated if active
+
     if (pipWindowRef.current && !pipWindowRef.current.closed) {
       const doc = pipWindowRef.current.document;
       const clockEl = doc.getElementById('pf-pip-clock');
-      const punchesEl = doc.getElementById('pf-pip-punches');
+      const workloadEl = doc.getElementById('pf-pip-workload');
+      const lunchEl = doc.getElementById('pf-pip-lunch');
+      const bankEl = doc.getElementById('pf-pip-bank');
       const statusEl = doc.getElementById('pf-pip-status');
       if (clockEl) clockEl.textContent = privacyMode ? '••:••:••' : currentTime;
-      if (punchesEl) punchesEl.textContent = payload.punchListText;
-      if (statusEl) statusEl.textContent = `Trab: ${payload.workedText} · Próx: ${payload.nextPunchLabel}`;
+      if (workloadEl) workloadEl.textContent = `Carga: ${overlaySnapshot.workloadStatusText}`;
+      if (lunchEl) lunchEl.textContent = `Almoço: ${overlaySnapshot.lunchStatusText}`;
+      if (bankEl) {
+        bankEl.textContent = `Banco: ${overlaySnapshot.liveBankFormatted} (${overlaySnapshot.todayDeltaFormatted})`;
+      }
+      if (statusEl) statusEl.textContent = `Próx: ${payload.nextPunchLabel}`;
     }
-  }, [todayPunches, workSchedule, widgetPinned, privacyMode, currentTime, currentDate]);
+  }, [
+    todayPunches,
+    workSchedule,
+    widgetPinned,
+    privacyMode,
+    currentTime,
+    currentDate,
+    overlaySnapshot,
+  ]);
 
   const handleSaveCredentials = (credentials: { usuario: string; senha: string }) => {
     setUsuario(credentials.usuario);
@@ -952,20 +1284,43 @@ export default function App() {
   };
 
   const handleClearHistory = () => {
+    const prevPunches = punches;
     setPunches([]);
     localStorage.removeItem(STORAGE_KEYS.HISTORY);
+    if (firebaseUser?.emailVerified) {
+      for (const p of prevPunches) {
+        void deletePunchFromFirestore(firebaseUser.uid, p.id).catch((err) => {
+          setFirebaseError(err instanceof Error ? err.message : String(err));
+        });
+      }
+    }
   };
 
   const handleDeletePunch = (id: string) => {
     const updated = punches.filter((p) => p.id !== id);
     setPunches(updated);
     localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(updated));
+    if (firebaseUser?.emailVerified) {
+      remotePunchIdsRef.current.delete(sanitizeFirestoreDocId(id, 'punch'));
+      void deletePunchFromFirestore(firebaseUser.uid, id).catch((err) => {
+        setFirebaseError(err instanceof Error ? err.message : String(err));
+      });
+    }
   };
 
   const handleClearSimulated = () => {
+    const removed = punches.filter((p) => p.status === 'simulado');
     const updated = punches.filter((p) => p.status !== 'simulado');
     setPunches(updated);
     localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(updated));
+    if (firebaseUser?.emailVerified) {
+      for (const p of removed) {
+        remotePunchIdsRef.current.delete(sanitizeFirestoreDocId(p.id, 'punch'));
+        void deletePunchFromFirestore(firebaseUser.uid, p.id).catch((err) => {
+          setFirebaseError(err instanceof Error ? err.message : String(err));
+        });
+      }
+    }
   };
 
   const handleChangeExecutionOption = (nextHuman: boolean, nextVis: AutoVisibility) => {
@@ -981,6 +1336,11 @@ export default function App() {
     const updated = [newRecord, ...punches];
     setPunches(updated);
     localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(updated));
+    if (firebaseUser?.emailVerified) {
+      void upsertPunchToFirestore(firebaseUser.uid, newRecord).catch((err) => {
+        setFirebaseError(err instanceof Error ? err.message : String(err));
+      });
+    }
   };
 
   const handleUpdateSchedule = (newSchedule: WorkScheduleConfig) => {
@@ -1096,11 +1456,268 @@ export default function App() {
     reader.readAsText(file);
   };
 
+  const buildCurrentUserSettingsSyncInput = useCallback(
+    () => ({
+      workSchedule,
+      bancoBaseline,
+      autoLunchReturnEnabled: autoPunchConfig.autoLunchReturnEnabled,
+      autoLunchReturnMode: autoPunchConfig.autoLunchReturnMode,
+      overlayReminderConfig,
+      themeColor,
+      isDarkMode,
+    }),
+    [
+      workSchedule,
+      bancoBaseline,
+      autoPunchConfig.autoLunchReturnEnabled,
+      autoPunchConfig.autoLunchReturnMode,
+      overlayReminderConfig,
+      themeColor,
+      isDarkMode,
+    ]
+  );
+
+  const handleFirebaseSignIn = useCallback(async () => {
+    setFirebaseError(null);
+    setFirebaseSyncStatus('syncing');
+    try {
+      const user = await signInWithGooglePopup();
+      if (!user.emailVerified) {
+        setFirebaseError('Sua conta Google precisa estar com o e-mail verificado.');
+        setFirebaseSyncStatus('error');
+        return;
+      }
+      showTimedToast(`☁️ Conectado ao Firebase como ${user.displayName || user.email}!`);
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setFirebaseSyncStatus('idle');
+        return;
+      }
+      setFirebaseError(
+        err instanceof Error ? err.message : 'Não foi possível entrar com sua conta Google.'
+      );
+      setFirebaseSyncStatus('error');
+    }
+  }, [showTimedToast]);
+
+  const handleFirebaseSignOut = useCallback(async () => {
+    try {
+      await signOutFirebase();
+      remotePunchIdsRef.current.clear();
+      remoteJobIdsRef.current.clear();
+      setFirebaseSyncStatus('idle');
+      setFirebaseError(null);
+      showTimedToast('Desconectado do Firebase.');
+    } catch (err: unknown) {
+      setFirebaseError(err instanceof Error ? err.message : 'Erro ao sair da conta.');
+    }
+  }, [showTimedToast]);
+
+  const handleFirebaseSyncNow = useCallback(async () => {
+    if (!firebaseUser?.emailVerified) return;
+    setFirebaseSyncStatus('syncing');
+    setFirebaseError(null);
+    try {
+      await ensureUserRootDocuments({
+        uid: firebaseUser.uid,
+        email: firebaseUser.email,
+        displayName: firebaseUser.displayName,
+        portalUser: usuario,
+        settings: buildCurrentUserSettingsSyncInput(),
+      });
+      await syncPunchesBatchToFirestore(firebaseUser.uid, punchesRef.current);
+      for (const job of autoPunchConfig.scheduledJobs) {
+        await upsertScheduledJobToFirestore(firebaseUser.uid, job);
+      }
+      setFirebaseSyncStatus('synced');
+      setFirebaseLastSyncAt(Date.now());
+      showTimedToast('✅ Dados sincronizados com o Firebase Firestore!');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/permission|insufficient/i.test(msg)) {
+        setFirestoreAsyncError(err instanceof Error ? err : new Error(msg));
+        return;
+      }
+      setFirebaseError(msg);
+      setFirebaseSyncStatus('error');
+    }
+  }, [
+    firebaseUser,
+    usuario,
+    buildCurrentUserSettingsSyncInput,
+    autoPunchConfig.scheduledJobs,
+    showTimedToast,
+  ]);
+
+  // Listen to Firebase Auth state & wire real-time Firestore listeners when authenticated
+  useEffect(() => {
+    let unsubFirestore: (() => void) | null = null;
+    let cancelled = false;
+
+    const unsubAuth = onAuthStateChanged(auth, async (user) => {
+      if (unsubFirestore) {
+        unsubFirestore();
+        unsubFirestore = null;
+      }
+      setFirebaseUser(user);
+      setFirebaseAuthReady(true);
+
+      if (!user || !user.emailVerified) {
+        remotePunchIdsRef.current.clear();
+        remoteJobIdsRef.current.clear();
+        setFirebaseSyncStatus('idle');
+        return;
+      }
+
+      setFirebaseSyncStatus('syncing');
+      setFirebaseError(null);
+      try {
+        await ensureUserRootDocuments({
+          uid: user.uid,
+          email: user.email,
+          displayName: user.displayName,
+          portalUser: usuario,
+          settings: buildCurrentUserSettingsSyncInput(),
+        });
+        await syncPunchesBatchToFirestore(user.uid, punchesRef.current);
+        for (const job of autoPunchConfig.scheduledJobs) {
+          await upsertScheduledJobToFirestore(user.uid, job);
+        }
+        if (cancelled) return;
+
+        unsubFirestore = subscribeUserFirestoreData({
+          uid: user.uid,
+          onSettings: (remoteSettings) => {
+            applyingRemoteFirestoreRef.current = true;
+            if (remoteSettings.workSchedule) {
+              setWorkSchedule(remoteSettings.workSchedule);
+              persistConfigPatch({ workSchedule: remoteSettings.workSchedule });
+            }
+            if (remoteSettings.bancoBaseline) {
+              setBancoBaseline(remoteSettings.bancoBaseline);
+              persistConfigPatch({ bancoBaseline: remoteSettings.bancoBaseline });
+            }
+            setFirebaseSyncStatus('synced');
+            setFirebaseLastSyncAt(Date.now());
+            setTimeout(() => {
+              applyingRemoteFirestoreRef.current = false;
+            }, 50);
+          },
+          onPunches: (remotePunches) => {
+            remotePunchIdsRef.current = new Set(
+              remotePunches.map((p) => sanitizeFirestoreDocId(p.id, 'punch'))
+            );
+            setPunches((prev) => {
+              const merged = mergeRemotePunchesWithLocal(prev, remotePunches);
+              localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(merged));
+              return merged;
+            });
+            setFirebaseSyncStatus('synced');
+            setFirebaseLastSyncAt(Date.now());
+          },
+          onJobs: (remoteJobs) => {
+            remoteJobIdsRef.current = new Set(
+              remoteJobs.map((j) => sanitizeFirestoreDocId(j.id, 'job'))
+            );
+            setAutoPunchConfig((prev) => {
+              const mergedJobs = mergeRemoteJobsWithLocal(prev.scheduledJobs, remoteJobs);
+              const nextCfg = { ...prev, scheduledJobs: mergedJobs };
+              persistConfigPatch({ autoPunchConfig: nextCfg });
+              return nextCfg;
+            });
+            setFirebaseSyncStatus('synced');
+            setFirebaseLastSyncAt(Date.now());
+          },
+          onError: (err) => {
+            setFirestoreAsyncError(err);
+          },
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/permission|insufficient/i.test(msg)) {
+          setFirestoreAsyncError(err instanceof Error ? err : new Error(msg));
+          return;
+        }
+        setFirebaseError(msg);
+        setFirebaseSyncStatus('error');
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubAuth();
+      if (unsubFirestore) unsubFirestore();
+    };
+  }, []);
+
+  // Automatically push newly created local punches to Firestore when signed in
+  useEffect(() => {
+    if (!firebaseUser?.emailVerified) return;
+    const unpushed = punches.filter(
+      (p) => !remotePunchIdsRef.current.has(sanitizeFirestoreDocId(p.id, 'punch'))
+    );
+    if (unpushed.length === 0) return;
+
+    for (const punch of unpushed) {
+      const safeId = sanitizeFirestoreDocId(punch.id, 'punch');
+      remotePunchIdsRef.current.add(safeId);
+      void upsertPunchToFirestore(firebaseUser.uid, punch)
+        .then(() => {
+          setFirebaseSyncStatus('synced');
+          setFirebaseLastSyncAt(Date.now());
+        })
+        .catch((err: unknown) => {
+          remotePunchIdsRef.current.delete(safeId);
+          const msg = err instanceof Error ? err.message : String(err);
+          setFirebaseError(msg);
+          setFirebaseSyncStatus('error');
+        });
+    }
+  }, [punches, firebaseUser]);
+
+  // Automatically sync scheduled jobs & settings diffs to Firestore when signed in
+  useEffect(() => {
+    if (!firebaseUser?.emailVerified || applyingRemoteFirestoreRef.current) return;
+
+    const currentJobIds = new Set(
+      autoPunchConfig.scheduledJobs.map((j) => sanitizeFirestoreDocId(j.id, 'job'))
+    );
+    for (const prevId of Array.from(remoteJobIdsRef.current)) {
+      if (!currentJobIds.has(prevId)) {
+        remoteJobIdsRef.current.delete(prevId);
+        void deleteScheduledJobFromFirestore(firebaseUser.uid, prevId).catch(() => {});
+      }
+    }
+    for (const job of autoPunchConfig.scheduledJobs) {
+      const safeId = sanitizeFirestoreDocId(job.id, 'job');
+      remoteJobIdsRef.current.add(safeId);
+      void upsertScheduledJobToFirestore(firebaseUser.uid, job).catch(() => {});
+    }
+
+    const timer = setTimeout(() => {
+      void syncSettingsToFirestore(firebaseUser.uid, buildCurrentUserSettingsSyncInput())
+        .then(() => {
+          setFirebaseSyncStatus('synced');
+          setFirebaseLastSyncAt(Date.now());
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          setFirebaseError(msg);
+          setFirebaseSyncStatus('error');
+        });
+    }, 500);
+
+    return () => clearTimeout(timer);
+  }, [firebaseUser, autoPunchConfig.scheduledJobs, buildCurrentUserSettingsSyncInput]);
+
   const handleSyncPunchesFromPortal = useCallback(
     (portalPunches: string[]) => {
       const normalized = normalizePortalMarcacoes(portalPunches);
       if (normalized.length === 0) return;
 
+      lastPunchSuccessEpochRef.current = Date.now();
+      setPunchError(null);
       const todayRaw = formatLocalRawDate(currentDate);
       setPunches((prev) => {
         const todayExistingTimes = new Set(
@@ -1155,6 +1772,8 @@ export default function App() {
           }
     ) => {
       setShowPortalInteractive(false);
+      lastPunchSuccessEpochRef.current = Math.max(Date.now(), punchDate.getTime());
+      setPunchError(null);
       const isSimulated = typeof options === 'boolean' ? options : Boolean(options?.isSimulated);
       const isAuto = typeof options === 'object' ? Boolean(options?.isAuto) : false;
       const skipLunchPrompt =
@@ -1804,38 +2423,83 @@ export default function App() {
   };
 
   const handleOpenFloatingMiniWidget = async () => {
+    setShowFloatingMiniWidget(true);
+    syncAndroidOverlayStatus({
+      workloadText: `Carga: ${overlaySnapshot.workloadStatusText}`,
+      lunchText: `Almoço: ${overlaySnapshot.lunchStatusText}`,
+      bankText: `Banco: ${overlaySnapshot.liveBankFormatted} (${overlaySnapshot.todayDeltaFormatted})`,
+      workloadReached: overlaySnapshot.isWorkloadReached,
+    });
+
     const pip = (window as unknown as {
       documentPictureInPicture?: { requestWindow: (opts: { width: number; height: number }) => Promise<Window> };
     }).documentPictureInPicture;
 
     if (pip && typeof pip.requestWindow === 'function') {
       try {
-        const win = await pip.requestWindow({ width: 320, height: 220 });
+        const win = await pip.requestWindow({ width: 340, height: 245 });
         pipWindowRef.current = win;
+        const doc = win.document;
         const payload = buildWidgetPayload(todayPunches, workSchedule, currentDate, privacyMode);
-        win.document.body.innerHTML = `
-          <div style="margin:0;padding:16px;font-family:system-ui,sans-serif;background:#0b0e14;color:#f8fafc;height:100vh;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <span style="font-size:10px;font-weight:800;letter-spacing:1px;color:#facc15;">PONTOFÁCIL · HOJE</span>
-              <span id="pf-pip-clock" style="font-family:monospace;font-size:16px;font-weight:800;">${privacyMode ? '••:••:••' : currentTime}</span>
-            </div>
-            <div id="pf-pip-punches" style="font-family:monospace;font-size:12px;background:rgba(255,255,255,0.06);padding:10px;border-radius:10px;border:1px solid rgba(255,255,255,0.12);">${payload.punchListText}</div>
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <span id="pf-pip-status" style="font-size:11px;color:#cbd5e1;">Trab: ${payload.workedText} · Próx: ${payload.nextPunchLabel}</span>
-              <button id="pf-pip-btn" style="background:#facc15;color:#09090b;border:0;border-radius:8px;padding:7px 12px;font-weight:800;font-size:11px;cursor:pointer;">Bater</button>
-            </div>
-          </div>
-        `;
-        win.document.getElementById('pf-pip-btn')?.addEventListener('click', () => {
+
+        doc.body.replaceChildren();
+        doc.body.style.margin = '0';
+
+        const root = doc.createElement('div');
+        root.style.cssText =
+          'padding:14px;font-family:system-ui,sans-serif;background:#0b0e14;color:#f8fafc;height:100vh;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;gap:8px;';
+
+        const topRow = doc.createElement('div');
+        topRow.style.cssText = 'display:flex;justify-content:space-between;align-items:center;';
+        const brand = doc.createElement('span');
+        brand.style.cssText = 'font-size:10px;font-weight:800;letter-spacing:1px;color:#facc15;';
+        brand.textContent = 'PONTOFÁCIL · SOBREPOSTO';
+        const clock = doc.createElement('span');
+        clock.id = 'pf-pip-clock';
+        clock.style.cssText = 'font-family:monospace;font-size:16px;font-weight:800;';
+        clock.textContent = privacyMode ? '••:••:••' : currentTime;
+        topRow.append(brand, clock);
+
+        const box = doc.createElement('div');
+        box.style.cssText =
+          'font-size:11px;background:rgba(255,255,255,0.06);padding:9px 10px;border-radius:10px;border:1px solid rgba(255,255,255,0.12);display:flex;flex-direction:column;gap:4px;';
+        const wLine = doc.createElement('div');
+        wLine.id = 'pf-pip-workload';
+        wLine.style.cssText = 'font-weight:700;color:#f8fafc;';
+        wLine.textContent = `Carga: ${overlaySnapshot.workloadStatusText}`;
+        const lLine = doc.createElement('div');
+        lLine.id = 'pf-pip-lunch';
+        lLine.style.cssText = 'color:#cbd5e1;';
+        lLine.textContent = `Almoço: ${overlaySnapshot.lunchStatusText}`;
+        const bLine = doc.createElement('div');
+        bLine.id = 'pf-pip-bank';
+        bLine.style.cssText = 'font-family:monospace;font-weight:800;color:#34d399;';
+        bLine.textContent = `Banco: ${overlaySnapshot.liveBankFormatted} (${overlaySnapshot.todayDeltaFormatted})`;
+        box.append(wLine, lLine, bLine);
+
+        const footRow = doc.createElement('div');
+        footRow.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;';
+        const statusSpan = doc.createElement('span');
+        statusSpan.id = 'pf-pip-status';
+        statusSpan.style.cssText = 'font-size:11px;color:#cbd5e1;';
+        statusSpan.textContent = `Próx: ${payload.nextPunchLabel}`;
+        const btn = doc.createElement('button');
+        btn.id = 'pf-pip-btn';
+        btn.style.cssText =
+          'background:#facc15;color:#09090b;border:0;border-radius:8px;padding:7px 12px;font-weight:800;font-size:11px;cursor:pointer;';
+        btn.textContent = 'Bater';
+        btn.addEventListener('click', () => {
           window.focus();
           handleInitiatePunch();
         });
-        return;
+        footRow.append(statusSpan, btn);
+
+        root.append(topRow, box, footRow);
+        doc.body.appendChild(root);
       } catch {
-        // Fallback to in-app floating mini-widget below
+        // In-app floating mini-widget already opened above
       }
     }
-    setShowFloatingMiniWidget(true);
   };
 
   // Lunch handlers (100% preserved)
@@ -1869,6 +2533,14 @@ export default function App() {
     startMobileLunchNotification(startMinuteEpoch, duration, endStr, targetEpoch);
     void scheduleServerLunchPush(targetEpoch, duration, endStr);
     scheduleAndroidNativeLunchAlarm(targetEpoch, endStr);
+
+    if (autoPunchConfig.autoLunchReturnEnabled) {
+      void syncAutoPunchToServer(autoPunchConfig, {
+        active: true,
+        targetEpoch,
+        expectedEndStr: endStr,
+      });
+    }
 
     if (punches.length > 0) {
       const updated = [...punches];
@@ -2501,6 +3173,14 @@ export default function App() {
                   <h5 className="font-bold text-red-700 dark:text-red-300 mb-1">Falha na Automação</h5>
                   <p className="pf-text-secondary leading-relaxed">{punchError}</p>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setPunchError(null)}
+                  className="pf-text-muted hover:opacity-80 cursor-pointer shrink-0 p-1"
+                  aria-label="Dispensar aviso de falha"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
             )}
 
@@ -2577,6 +3257,18 @@ export default function App() {
               onImportBackup={handleImportBackup}
               themeColor={activeThemeColor}
               isDarkMode={activeIsDarkMode}
+              firebaseSyncNode={
+                <FirebaseSyncCard
+                  user={firebaseUser}
+                  authReady={firebaseAuthReady}
+                  syncStatus={firebaseSyncStatus}
+                  lastSyncAt={firebaseLastSyncAt}
+                  errorMessage={firebaseError}
+                  onSignIn={handleFirebaseSignIn}
+                  onSignOut={handleFirebaseSignOut}
+                  onSyncNow={handleFirebaseSyncNow}
+                />
+              }
             />
           </div>
         )}
@@ -2591,6 +3283,11 @@ export default function App() {
               privacyMode={privacyMode}
               widgetPinned={widgetPinned}
               notificationPermission={notificationPermission}
+              overlaySnapshot={overlaySnapshot}
+              overlayConfig={overlayReminderConfig}
+              hourlyRemainingSeconds={overlayEval.hourlyRemainingSeconds}
+              onUpdateOverlayConfig={handleUpdateOverlayConfig}
+              onTriggerHourlyBankReminderNow={handleTriggerHourlyBankReminderNow}
               onTogglePinWidget={handleTogglePinWidget}
               onForceSyncWidget={handleForceSyncWidget}
               onOpenFloatingMiniWidget={handleOpenFloatingMiniWidget}
@@ -2616,12 +3313,19 @@ export default function App() {
         <p>LG lugar de gente · Portal Nossa Gente · Pernambucanas SAAA · PontoFácil Studio v3.0</p>
       </footer>
 
-      {/* In-App Floating Mini-Widget Fallback */}
+      {/* In-App Floating Mini-Widget Overlay */}
       {showFloatingMiniWidget && (
-        <div className="fixed bottom-4 right-4 z-40 w-72 pf-surface-solid border pf-border-accent-solid pf-card-radius shadow-2xl p-4 space-y-2.5">
+        <div
+          data-testid="floating-mini-widget"
+          className={`fixed z-40 w-80 max-w-[calc(100vw-2rem)] pf-surface-solid border pf-border-accent-solid pf-card-radius shadow-2xl p-3.5 space-y-2.5 ${
+            lunchActive
+              ? 'top-28 right-4 sm:top-auto sm:bottom-4 sm:left-4 sm:right-auto'
+              : 'bottom-4 right-4'
+          }`}
+        >
           <div className="flex items-center justify-between">
             <span className="text-[10px] font-extrabold uppercase tracking-wider pf-text-accent">
-              Mini-Widget · Hoje ({miniWidgetPayload.punchCount})
+              Status Sobreposto · Hoje ({miniWidgetPayload.punchCount})
             </span>
             <button
               type="button"
@@ -2636,12 +3340,41 @@ export default function App() {
             <span className="font-mono text-2xl font-black tabular-nums pf-text-accent">
               {privacyMode ? '••:••:••' : currentTime}
             </span>
-            <span className="font-mono text-xs pf-text-muted tabular-nums">
-              {miniWidgetPayload.workedText}
+            <span
+              className={`font-mono text-xs font-extrabold tabular-nums ${
+                overlaySnapshot.liveBankTotalMinutes >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-500'
+              }`}
+            >
+              Banco: {overlaySnapshot.liveBankFormatted}
             </span>
           </div>
-          <div className="text-[11px] font-mono pf-surface-muted pf-control-radius border pf-border px-2.5 py-2 leading-snug">
-            {miniWidgetPayload.punchListText}
+          <div className="space-y-1.5 text-[11px] pf-surface-muted pf-control-radius border pf-border px-2.5 py-2 leading-snug">
+            <div className="flex items-center justify-between gap-2">
+              <span className="pf-text-muted">Carga:</span>
+              <span
+                className={`font-semibold text-right ${
+                  overlaySnapshot.isWorkloadReached ? 'text-emerald-600 dark:text-emerald-400' : ''
+                }`}
+              >
+                {overlaySnapshot.workloadStatusText}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="pf-text-muted">Almoço:</span>
+              <span className="font-semibold text-right">{overlaySnapshot.lunchStatusText}</span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="pf-text-muted">Saldo / Lembrete 1h:</span>
+              <span className="font-mono text-[10px] text-right">
+                {overlaySnapshot.todayDeltaFormatted}
+                {overlayReminderConfig.hourlyBankReminderEnabled &&
+                overlayEval.hourlyRemainingSeconds > 0
+                  ? ` · Próx ${formatCountdown(overlayEval.hourlyRemainingSeconds)}`
+                  : ''}
+              </span>
+            </div>
           </div>
           <div className="flex items-center justify-between gap-2 pt-0.5">
             <span className="text-[10px] pf-text-muted truncate">
@@ -2737,6 +3470,18 @@ export default function App() {
         onExportBackup={handleExportBackup}
         onImportBackup={handleImportBackup}
         onNotificationStatusChange={(status) => setNotificationPermission(status)}
+        firebaseSyncNode={
+          <FirebaseSyncCard
+            user={firebaseUser}
+            authReady={firebaseAuthReady}
+            syncStatus={firebaseSyncStatus}
+            lastSyncAt={firebaseLastSyncAt}
+            errorMessage={firebaseError}
+            onSignIn={handleFirebaseSignIn}
+            onSignOut={handleFirebaseSignOut}
+            onSyncNow={handleFirebaseSyncNow}
+          />
+        }
       />
 
       <TestResultModal

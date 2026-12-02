@@ -312,8 +312,8 @@ export async function executeServerPortalPunch(params: {
       };
     }
 
-    const norberAuthData = (await norberAuthRes.json()) as { Token?: string };
-    const norberToken = norberAuthData?.Token;
+    const norberAuthData = (await norberAuthRes.json()) as { Token?: string; token?: string };
+    const norberToken = norberAuthData?.Token || norberAuthData?.token;
     if (!norberToken) {
       return {
         success: false,
@@ -340,8 +340,9 @@ export async function executeServerPortalPunch(params: {
       const cfgData = (await cfgRes.json()) as {
         HoraAtual?: string;
         IsentoDePonto?: boolean;
+        isentoDePonto?: boolean;
       };
-      if (cfgData?.IsentoDePonto) {
+      if (cfgData?.IsentoDePonto || cfgData?.isentoDePonto) {
         return {
           success: false,
           error: 'Usuário configurado como isento de marcação de ponto no portal.',
@@ -411,3 +412,180 @@ export async function executeServerPortalPunch(params: {
     };
   }
 }
+
+export function decodeHtmlEntities(input: string): string {
+  if (!input) return '';
+  return input
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&aacute;/gi, 'á')
+    .replace(/&eacute;/gi, 'é')
+    .replace(/&iacute;/gi, 'í')
+    .replace(/&oacute;/gi, 'ó')
+    .replace(/&uacute;/gi, 'ú')
+    .replace(/&atilde;/gi, 'ã')
+    .replace(/&otilde;/gi, 'õ')
+    .replace(/&ccedil;/gi, 'ç')
+    .replace(/&ecirc;/gi, 'ê')
+    .replace(/&ocirc;/gi, 'ô')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&');
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function extractInputFieldValue(html: string, fieldName: string): string {
+  if (!html || !fieldName) return '';
+  const escaped = escapeRegExp(fieldName);
+  const tagRegex = new RegExp(
+    `<input\\b[^>]*\\bname\\s*=\\s*(?:"${escaped}"|'${escaped}')[^>]*>`,
+    'i'
+  );
+  const tagMatch = html.match(tagRegex);
+  if (!tagMatch) return '';
+  const valMatch = tagMatch[0].match(/\bvalue\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+  if (!valMatch) return '';
+  return decodeHtmlEntities(valMatch[1] ?? valMatch[2] ?? '');
+}
+
+export interface AspNetHiddenFields {
+  viewState: string;
+  viewStateGenerator: string;
+  viewStateEncrypted: string;
+  eventValidation: string;
+}
+
+export function extractAspNetHiddenFields(html: string): AspNetHiddenFields {
+  return {
+    viewState: extractInputFieldValue(html, '__VIEWSTATE'),
+    viewStateGenerator: extractInputFieldValue(html, '__VIEWSTATEGENERATOR'),
+    viewStateEncrypted: extractInputFieldValue(html, '__VIEWSTATEENCRYPTED'),
+    eventValidation: extractInputFieldValue(html, '__EVENTVALIDATION'),
+  };
+}
+
+export function getPortalLoginCandidates(usuario: string): string[] {
+  const cleanUser = usuario.trim();
+  if (!cleanUser) return [];
+  const digitsOnly = cleanUser.replace(/\D/g, '');
+  const candidates = [cleanUser];
+  if (digitsOnly.length === 11 && digitsOnly !== cleanUser) {
+    candidates.push(digitsOnly);
+  }
+  return candidates;
+}
+
+/**
+ * Builds the exact ASP.NET POST payload expected by LG Cloud principal2.aspx.
+ * Critically, LG's WebResource.axd Submit() copies txtLoginT -> txtLoginV and
+ * txtSenhaT -> txtSenhaV before posting; omitting the *V hidden fields causes
+ * the portal to reject valid credentials with "Login e/ou senha inválidos".
+ */
+export function buildPortalLoginFormBody(
+  fields: AspNetHiddenFields,
+  login: string,
+  senha: string
+): URLSearchParams {
+  const params = new URLSearchParams();
+  params.append('__LASTFOCUS', '');
+  params.append('__EVENTTARGET', 'ctl00$ContentPlaceHolder$btnEntrar');
+  params.append('__EVENTARGUMENT', '');
+  params.append('__VIEWSTATE', fields.viewState);
+  params.append('__VIEWSTATEGENERATOR', fields.viewStateGenerator);
+  params.append('__VIEWSTATEENCRYPTED', fields.viewStateEncrypted);
+  params.append('__EVENTVALIDATION', fields.eventValidation);
+  params.append('ctl00$cboIdioma', 'Português');
+  params.append(
+    'ctl00_cboIdioma_ClientState',
+    '{"logEntries":[],"value":"pt-BR","text":"Português","enabled":true}'
+  );
+  params.append('ctl00$ContentPlaceHolder$txtLoginT', login);
+  params.append('ctl00$ContentPlaceHolder$txtLoginV', login);
+  params.append('ctl00$ContentPlaceHolder$txtSenhaT', senha);
+  params.append('ctl00$ContentPlaceHolder$txtSenhaV', senha);
+  return params;
+}
+
+export function extractHtmlRedirectUrl(html: string, baseUrl: string): string | null {
+  if (!html) return null;
+  const metaMatch = html.match(
+    /<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+content\s*=\s*["'][^"']*url\s*=\s*([^"'\s>]+)/i
+  );
+  const jsLocMatch = html.match(
+    /(?:window\.location(?:\.href)?|location\.href)\s*=\s*["']([^"']+)["']/i
+  );
+  const jsMethodMatch = html.match(
+    /(?:window\.)?location\.(?:replace|assign)\(\s*["']([^"']+)["']\s*\)/i
+  );
+  const candidate = metaMatch?.[1] || jsLocMatch?.[1] || jsMethodMatch?.[1];
+  if (!candidate) return null;
+  try {
+    return new URL(decodeHtmlEntities(candidate), baseUrl).toString();
+  } catch {
+    return null;
+  }
+}
+
+export function detectPortalLoginFailure(params: {
+  html: string;
+  status: number;
+  locationHeader: string;
+  baseUrl: string;
+}): { failed: boolean; message?: string; htmlRedirectUrl?: string | null } {
+  const { html, status, locationHeader, baseUrl } = params;
+
+  const alertaMatch = html.match(/<[^>]*class="[^"]*msgAlerta[^"]*"[^>]*>([\s\S]*?)<\//i);
+  const textErrorMatch = html.match(/(Login e\/ou senha[^.<]+)/i);
+
+  if (alertaMatch || textErrorMatch) {
+    const rawMsg = alertaMatch
+      ? decodeHtmlEntities(alertaMatch[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim())
+      : textErrorMatch
+        ? textErrorMatch[1].trim()
+        : 'Login e/ou senha inválidos. Informe-os novamente.';
+    return { failed: true, message: rawMsg || 'Login e/ou senha inválidos. Informe-os novamente.' };
+  }
+
+  if (status >= 300 && status < 400 && locationHeader) {
+    return { failed: false };
+  }
+
+  const htmlRedirectUrl = extractHtmlRedirectUrl(html, baseUrl);
+  if (htmlRedirectUrl) {
+    return { failed: false, htmlRedirectUrl };
+  }
+
+  // If the server returned 200 OK with the login form still on screen and no redirect,
+  // login did NOT succeed.
+  if (
+    status >= 200 &&
+    status < 300 &&
+    !locationHeader &&
+    /ContentPlaceHolder_txtLoginT|ContentPlaceHolder_btnEntrar/i.test(html)
+  ) {
+    const lblMatch = html.match(
+      /id=["']ContentPlaceHolder_(?:lblMensagem|mensagens)["'][^>]*>([\s\S]*?)<\/(?:span|div)>/i
+    );
+    const lblText = lblMatch
+      ? decodeHtmlEntities(lblMatch[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim())
+      : '';
+    return {
+      failed: true,
+      message: lblText || 'O portal manteve a tela de login. Verifique usuário e senha.',
+    };
+  }
+
+  return { failed: false };
+}
+

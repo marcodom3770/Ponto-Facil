@@ -12,15 +12,25 @@ import {
 } from './src/utils/web-push-server';
 import { buildAndroidNativeWrapperZip } from './src/utils/android-wrapper';
 import {
+  buildPortalLoginFormBody,
   createUserKeyHash,
   decryptCredentialField,
   deriveStorageKey,
+  detectPortalLoginFailure,
   encryptCredentialField,
   executeServerPortalPunch,
+  extractAspNetHiddenFields,
+  extractHtmlRedirectUrl,
   formatLocalDateParts,
+  getPortalLoginCandidates,
   PersistedAutoPunchStore,
   ServerAutoPunchJobRecord,
 } from './src/utils/server-auto-punch';
+import {
+  formatBankHourPushBody,
+  HOURLY_BANK_REMINDER_MS,
+  projectClosedAppBankMinutes,
+} from './src/utils/overlay-status';
 import type { ScheduledPunchMode, ScheduledPunchRecurrence, ServerAutoPunchExecution } from './src/utils/auto-scheduler';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -291,8 +301,8 @@ function appendSidCookie(req: Request, res: Response, sid: string) {
 }
 
 /**
- * Helper used by dry-run connection check (/api/ponto/marcar)
- * Performs full ASP.NET login + follows SSO redirect up to Autoatendimento
+ * Helper used by dry-run connection check (/api/ponto/marcar) & server 24h auto-punch.
+ * Performs full ASP.NET login (including LG's required *V hidden fields) + follows SSO redirect up to Autoatendimento.
  */
 async function authenticateWithPortalServer(usuario: string, senha: string) {
   const targetUrl =
@@ -300,14 +310,7 @@ async function authenticateWithPortalServer(usuario: string, senha: string) {
   const logs: string[] = [];
   const cleanUser = usuario.trim();
   const cleanPass = senha.trim();
-  const digitsOnly = cleanUser.replace(/\D/g, '');
-
-  // Testar exatamente o login informado (e se digitado com pontos, só tentar sem pontos se o informado falhar;
-  // nunca disparar múltiplos palpites caso seja exatamente o CPF numérico padrão)
-  const candidates: string[] = [cleanUser];
-  if (digitsOnly.length === 11 && digitsOnly !== cleanUser) {
-    candidates.push(digitsOnly);
-  }
+  const candidates = getPortalLoginCandidates(cleanUser);
 
   for (let i = 0; i < candidates.length; i++) {
     const candidateLogin = candidates[i];
@@ -341,120 +344,49 @@ async function authenticateWithPortalServer(usuario: string, senha: string) {
     const html1 = await res1.text();
     logs.push(`[${i * 4 + 2}] Conexão HTTP 200 OK estabelecida. Lendo formulário...`);
 
-    const extractField = (htmlStr: string, name: string) => {
-      const inputMatch = htmlStr.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`, 'i'));
-      if (!inputMatch) return '';
-      const valMatch = inputMatch[0].match(/value="([^"]*)"/i);
-      return valMatch ? valMatch[1] : '';
-    };
-
-    let currentHtml = html1;
-    let loc = '';
-    let lastErrorMsg = '';
-    let loginAccepted = false;
-
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      const viewState = extractField(currentHtml, '__VIEWSTATE');
-      const viewStateGen = extractField(currentHtml, '__VIEWSTATEGENERATOR');
-      const viewStateEnc = extractField(currentHtml, '__VIEWSTATEENCRYPTED');
-      const eventVal = extractField(currentHtml, '__EVENTVALIDATION');
-
-      if (!viewState) {
-        throw new Error('Tokens ASP.NET (__VIEWSTATE) não encontrados na página do portal.');
-      }
-
-      if (attempt === 1) {
-        logs.push(
-          `[${i * 5 + 3}] Formulário validado. Submetendo #ContentPlaceHolder_txtLoginT="${candidateLogin}" via #ContentPlaceHolder_btnEntrar...`
-        );
-      } else {
-        logs.push(
-          `[${i * 5 + 4}] Aguardou 5s na tela do portal. Clicando em #ContentPlaceHolder_btnEntrar novamente (tentativa ${attempt})...`
-        );
-      }
-
-      const params = new URLSearchParams();
-      params.append('__LASTFOCUS', '');
-      params.append('__EVENTTARGET', 'ctl00$ContentPlaceHolder$btnEntrar');
-      params.append('__EVENTARGUMENT', '');
-      params.append('__VIEWSTATE', viewState);
-      params.append('__VIEWSTATEGENERATOR', viewStateGen);
-      params.append('__VIEWSTATEENCRYPTED', viewStateEnc);
-      params.append('__EVENTVALIDATION', eventVal);
-      params.append('ctl00$cboIdioma', 'Português');
-      params.append(
-        'ctl00_cboIdioma_ClientState',
-        '{"logEntries":[],"value":"pt-BR","text":"Português","enabled":true}'
-      );
-      params.append('ctl00$ContentPlaceHolder$txtLoginT', candidateLogin);
-      params.append('ctl00$ContentPlaceHolder$txtLoginV', '');
-      params.append('ctl00$ContentPlaceHolder$txtSenhaT', cleanPass);
-      params.append('ctl00$ContentPlaceHolder$txtSenhaV', '');
-
-      const postCookie = buildCookieHeaderForHost(cookieJar, 'pernambucanas.lgcloud.com.br');
-      const res2 = await fetch(targetUrl, {
-        method: 'POST',
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          Cookie: postCookie,
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Referer: targetUrl,
-          Origin: 'https://pernambucanas.lgcloud.com.br',
-        },
-        body: params.toString(),
-        redirect: 'manual',
-      });
-
-      storeUpstreamCookies(cookieJar, res2.headers, 'pernambucanas.lgcloud.com.br');
-      loc = res2.headers.get('location') || '';
-      const html2 = await res2.text();
-
-      const alertaMatch = html2.match(/<[^>]*class="[^"]*msgAlerta[^"]*"[^>]*>([\s\S]*?)<\//i);
-      const textErrorMatch = html2.match(/(Login e\/ou senha[^.<]+)/i);
-
-      if (alertaMatch || textErrorMatch) {
-        const rawMsg = alertaMatch
-          ? alertaMatch[1]
-              .replace(/&#225;/g, 'á')
-              .replace(/&#233;/g, 'é')
-              .replace(/&#243;/g, 'ó')
-              .replace(/&#237;/g, 'í')
-              .replace(/&#227;/g, 'ã')
-              .replace(/&#245;/g, 'õ')
-              .replace(/&#231;/g, 'ç')
-              .replace(/&#250;/g, 'ú')
-              .replace(/&#234;/g, 'ê')
-              .replace(/&#244;/g, 'ô')
-              .replace(/&amp;/g, '&')
-              .replace(/<[^>]+>/g, '')
-              .replace(/\s+/g, ' ')
-              .trim()
-          : textErrorMatch
-            ? textErrorMatch[1].trim()
-            : 'Login e/ou senha inválidos. Informe-os novamente.';
-
-        lastErrorMsg = rawMsg;
-        logs.push(`[ERRO RETORNADO PELO PORTAL - Tentativa ${attempt}] "${rawMsg}" (usuário: "${candidateLogin}")`);
-
-        if (attempt === 1) {
-          logs.push('[AGUARDANDO 5s] Mantendo mesma tela/sessão por 5 segundos antes de apertar Entrar novamente...');
-          currentHtml = html2;
-          await new Promise((r) => setTimeout(r, 5000));
-          continue;
-        }
-        break;
-      }
-
-      loginAccepted = true;
-      break;
+    const fields = extractAspNetHiddenFields(html1);
+    if (!fields.viewState) {
+      throw new Error('Tokens ASP.NET (__VIEWSTATE) não encontrados na página do portal.');
     }
 
-    if (!loginAccepted) {
+    logs.push(
+      `[${i * 4 + 3}] Formulário validado. Submetendo login="${candidateLogin}" (campos txtLoginT + txtLoginV / txtSenhaT + txtSenhaV)...`
+    );
+
+    const params = buildPortalLoginFormBody(fields, candidateLogin, cleanPass);
+    const postCookie = buildCookieHeaderForHost(cookieJar, 'pernambucanas.lgcloud.com.br');
+    const res2 = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        Cookie: postCookie,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Referer: targetUrl,
+        Origin: 'https://pernambucanas.lgcloud.com.br',
+      },
+      body: params.toString(),
+      redirect: 'manual',
+    });
+
+    storeUpstreamCookies(cookieJar, res2.headers, 'pernambucanas.lgcloud.com.br');
+    const loc = res2.headers.get('location') || '';
+    const html2 = await res2.text();
+
+    const check = detectPortalLoginFailure({
+      html: html2,
+      status: res2.status,
+      locationHeader: loc,
+      baseUrl: targetUrl,
+    });
+
+    if (check.failed) {
+      const errMsg = check.message || 'Login e/ou senha inválidos. Informe-os novamente.';
+      logs.push(`[ERRO RETORNADO PELO PORTAL] "${errMsg}" (usuário: "${candidateLogin}")`);
       if (i === candidates.length - 1) {
         return {
           authenticated: false,
-          error: lastErrorMsg || 'Login e/ou senha inválidos. Informe-os novamente.',
+          error: errMsg,
           logs,
           cookieJar,
           successfulLogin: candidateLogin,
@@ -463,15 +395,15 @@ async function authenticateWithPortalServer(usuario: string, senha: string) {
       continue;
     }
 
-    // Segue redirecionamento até o Autoatendimento para confirmar sessão ativa
+    // Segue redirecionamento HTTP 3xx ou HTML/JS SSO até o Autoatendimento para confirmar sessão ativa
     let currentUrl = loc
       ? loc.startsWith('http')
         ? loc
         : new URL(loc, targetUrl).toString()
-      : 'https://pnb-prd-aa.lgcloud.com.br/Autoatendimento/index.html#/home';
+      : check.htmlRedirectUrl || 'https://pnb-prd-aa.lgcloud.com.br/Autoatendimento/index.html#/home';
 
     let hops = 0;
-    while (hops < 6) {
+    while (hops < 8) {
       hops++;
       const parsed = new URL(currentUrl);
       const ck = buildCookieHeaderForHost(cookieJar, parsed.hostname);
@@ -487,14 +419,21 @@ async function authenticateWithPortalServer(usuario: string, senha: string) {
       const nextLoc = hopRes.headers.get('location');
       if (hopRes.status >= 300 && hopRes.status < 400 && nextLoc) {
         currentUrl = nextLoc.startsWith('http') ? nextLoc : new URL(nextLoc, currentUrl).toString();
-      } else {
-        break;
+        continue;
       }
+      const hopType = hopRes.headers.get('content-type') || '';
+      if (hopType.includes('text/html')) {
+        const hopHtml = await hopRes.text();
+        const htmlHopNext = extractHtmlRedirectUrl(hopHtml, currentUrl);
+        if (htmlHopNext && htmlHopNext !== currentUrl) {
+          currentUrl = htmlHopNext;
+          continue;
+        }
+      }
+      break;
     }
 
-    logs.push(
-      `[${i * 5 + 5}] ✓ Login aceito! Redirecionado para: ${currentUrl}`
-    );
+    logs.push(`[${i * 4 + 4}] ✓ Login aceito! Redirecionado para: ${currentUrl}`);
 
     return {
       authenticated: true,
@@ -530,14 +469,41 @@ async function startServer() {
   // ── WEB PUSH (VAPID) BACKGROUND ALARM SCHEDULER + ANDROID OVERLAY WRAPPER ──
   const vapidStoragePath = path.resolve(__dirname, '.pontofacil-vapid.json');
   const pushSchedulesPath = path.resolve(__dirname, '.pontofacil-push-schedules.json');
+  const reminderSchedulesPath = path.resolve(__dirname, '.pontofacil-reminder-schedules.json');
   const vapidKeys = loadOrCreateVapidKeys(vapidStoragePath);
   const pushSubscriptions = new Map<string, PushSubscriptionJSON>();
   const scheduledLunchPushes = new Map<string, ScheduledLunchPush>();
+
+  interface ScheduledStatusReminderRecord {
+    id: string;
+    subscription: PushSubscriptionJSON;
+    workloadAlertEnabled: boolean;
+    workloadTargetEpoch: number | null;
+    workloadSentDateRaw: string;
+    expectedMinutesToday: number;
+    workedMinutesAtSync: number;
+    hourlyBankEnabled: boolean;
+    nextHourlyEpoch: number | null;
+    liveBankAtSyncMinutes: number;
+    shiftActiveNow: boolean;
+    syncedAtEpoch: number;
+    timeZone: string;
+  }
+  const scheduledStatusReminders = new Map<string, ScheduledStatusReminderRecord>();
 
   const persistPushSchedules = () => {
     try {
       const list = [...scheduledLunchPushes.values()];
       fs.writeFileSync(pushSchedulesPath, JSON.stringify(list, null, 2), 'utf8');
+    } catch {
+      // Non-fatal in read-only filesystems
+    }
+  };
+
+  const persistReminderSchedules = () => {
+    try {
+      const list = [...scheduledStatusReminders.values()];
+      fs.writeFileSync(reminderSchedulesPath, JSON.stringify(list, null, 2), 'utf8');
     } catch {
       // Non-fatal in read-only filesystems
     }
@@ -556,17 +522,32 @@ async function startServer() {
         }
       }
     }
+    if (fs.existsSync(reminderSchedulesPath)) {
+      const rawRem = JSON.parse(fs.readFileSync(reminderSchedulesPath, 'utf8'));
+      if (Array.isArray(rawRem)) {
+        const cutoff = Date.now() - 48 * 3600 * 1000;
+        for (const item of rawRem as ScheduledStatusReminderRecord[]) {
+          if (item?.id && item?.subscription?.endpoint && item.syncedAtEpoch > cutoff) {
+            scheduledStatusReminders.set(item.id, item);
+            pushSubscriptions.set(item.subscription.endpoint, item.subscription);
+          }
+        }
+      }
+    }
   } catch {
     // Ignore corrupted cache
   }
 
   let pushLoopBusy = false;
   setInterval(async () => {
-    if (pushLoopBusy || scheduledLunchPushes.size === 0) return;
+    if (pushLoopBusy || (scheduledLunchPushes.size === 0 && scheduledStatusReminders.size === 0)) {
+      return;
+    }
     pushLoopBusy = true;
     try {
       const now = Date.now();
       let dirty = false;
+      let remDirty = false;
 
       for (const [id, sched] of scheduledLunchPushes.entries()) {
         if (!sched.preAlertSent && !sched.alarmSent && sched.preAlertEpoch > 0 && now >= sched.preAlertEpoch && now < sched.targetEpoch) {
@@ -620,7 +601,96 @@ async function startServer() {
         }
       }
 
+      for (const [id, rem] of scheduledStatusReminders.entries()) {
+        const localParts = formatLocalDateParts(new Date(now), rem.timeZone || 'America/Sao_Paulo');
+
+        // 1. Daily workload 100% completion push
+        if (
+          rem.workloadAlertEnabled &&
+          rem.workloadTargetEpoch &&
+          now >= rem.workloadTargetEpoch &&
+          now - rem.workloadTargetEpoch <= 4 * 3600 * 1000 &&
+          rem.workloadSentDateRaw !== localParts.localRawDate
+        ) {
+          rem.workloadSentDateRaw = localParts.localRawDate;
+          remDirty = true;
+          const projectedBank = projectClosedAppBankMinutes({
+            liveBankAtSyncMinutes: rem.liveBankAtSyncMinutes,
+            syncedAtEpoch: rem.syncedAtEpoch,
+            shiftActiveNow: rem.shiftActiveNow,
+            nowMs: now,
+          });
+          const bankMsg = formatBankHourPushBody({
+            projectedBankMinutes: projectedBank,
+            shiftActiveNow: rem.shiftActiveNow,
+            expectedMinutesToday: rem.expectedMinutesToday,
+            workedMinutesAtSync: rem.workedMinutesAtSync,
+            syncedAtEpoch: rem.syncedAtEpoch,
+            nowMs: now,
+          });
+          const result = await sendWebPushNotification(
+            rem.subscription,
+            {
+              type: 'workload_reached',
+              title: '✅ Carga Horária do Dia Concluída!',
+              body: `Você atingiu sua carga diária às ${localParts.localShortTime}. ${bankMsg.title}`,
+            },
+            vapidKeys
+          );
+          if (result.status === 404 || result.status === 410) {
+            scheduledStatusReminders.delete(id);
+            pushSubscriptions.delete(rem.subscription.endpoint);
+            remDirty = true;
+            continue;
+          }
+        }
+
+        // 2. Hourly real-time Banco de Horas reminder push
+        if (rem.hourlyBankEnabled && rem.nextHourlyEpoch && now >= rem.nextHourlyEpoch) {
+          let nextDue = rem.nextHourlyEpoch + HOURLY_BANK_REMINDER_MS;
+          while (nextDue <= now) nextDue += HOURLY_BANK_REMINDER_MS;
+          rem.nextHourlyEpoch = nextDue;
+          remDirty = true;
+
+          const projectedBank = projectClosedAppBankMinutes({
+            liveBankAtSyncMinutes: rem.liveBankAtSyncMinutes,
+            syncedAtEpoch: rem.syncedAtEpoch,
+            shiftActiveNow: rem.shiftActiveNow,
+            nowMs: now,
+          });
+          const bankMsg = formatBankHourPushBody({
+            projectedBankMinutes: projectedBank,
+            shiftActiveNow: rem.shiftActiveNow,
+            expectedMinutesToday: rem.expectedMinutesToday,
+            workedMinutesAtSync: rem.workedMinutesAtSync,
+            syncedAtEpoch: rem.syncedAtEpoch,
+            nowMs: now,
+          });
+          const result = await sendWebPushNotification(
+            rem.subscription,
+            {
+              type: 'hourly_bank',
+              title: bankMsg.title,
+              body: bankMsg.body,
+            },
+            vapidKeys
+          );
+          if (result.status === 404 || result.status === 410) {
+            scheduledStatusReminders.delete(id);
+            pushSubscriptions.delete(rem.subscription.endpoint);
+            remDirty = true;
+            continue;
+          }
+        }
+
+        if (now - rem.syncedAtEpoch > 48 * 3600 * 1000) {
+          scheduledStatusReminders.delete(id);
+          remDirty = true;
+        }
+      }
+
       if (dirty) persistPushSchedules();
+      if (remDirty) persistReminderSchedules();
     } finally {
       pushLoopBusy = false;
     }
@@ -685,6 +755,67 @@ async function startServer() {
     } else if (!endpoint) {
       scheduledLunchPushes.clear();
       persistPushSchedules();
+    }
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/push/schedule-reminders', (req, res) => {
+    const sub = req.body?.subscription as PushSubscriptionJSON | undefined;
+    if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
+      return res.status(400).json({ ok: false, error: 'Assinatura Push ausente ou inválida.' });
+    }
+
+    pushSubscriptions.set(sub.endpoint, sub);
+    const prev = scheduledStatusReminders.get(sub.endpoint);
+    const now = Date.now();
+
+    const workloadAlertEnabled = Boolean(req.body?.workloadAlertEnabled);
+    const rawTarget = req.body?.workloadTargetEpoch;
+    const workloadTargetEpoch =
+      typeof rawTarget === 'number' && Number.isFinite(rawTarget) ? rawTarget : null;
+    const hourlyBankEnabled = Boolean(req.body?.hourlyBankEnabled);
+    const rawNextHourly = req.body?.nextHourlyEpoch;
+    const nextHourlyEpoch =
+      hourlyBankEnabled && typeof rawNextHourly === 'number' && Number.isFinite(rawNextHourly)
+        ? Math.max(now + 10_000, rawNextHourly)
+        : hourlyBankEnabled
+          ? now + HOURLY_BANK_REMINDER_MS
+          : null;
+
+    scheduledStatusReminders.set(sub.endpoint, {
+      id: sub.endpoint,
+      subscription: sub,
+      workloadAlertEnabled,
+      workloadTargetEpoch,
+      workloadSentDateRaw: prev?.workloadSentDateRaw || '',
+      expectedMinutesToday: Number(req.body?.expectedMinutesToday) || 0,
+      workedMinutesAtSync: Number(req.body?.workedMinutesAtSync) || 0,
+      hourlyBankEnabled,
+      nextHourlyEpoch,
+      liveBankAtSyncMinutes: Number(req.body?.liveBankAtSyncMinutes) || 0,
+      shiftActiveNow: Boolean(req.body?.shiftActiveNow),
+      syncedAtEpoch: Number(req.body?.syncedAtEpoch) || now,
+      timeZone: String(req.body?.timeZone || 'America/Sao_Paulo').trim() || 'America/Sao_Paulo',
+    });
+    persistReminderSchedules();
+
+    return res.json({
+      ok: true,
+      workloadAlertEnabled,
+      workloadTargetEpoch,
+      hourlyBankEnabled,
+      nextHourlyEpoch,
+    });
+  });
+
+  app.post('/api/push/cancel-reminders', (req, res) => {
+    const endpoint = String(req.body?.endpoint || '').trim();
+    if (endpoint && scheduledStatusReminders.has(endpoint)) {
+      scheduledStatusReminders.delete(endpoint);
+      persistReminderSchedules();
+    } else if (!endpoint) {
+      scheduledStatusReminders.clear();
+      persistReminderSchedules();
     }
     return res.json({ ok: true });
   });
@@ -1690,6 +1821,25 @@ async function startServer() {
               return banner;
             }
 
+            function syncLgPortalValues(userField, passField, userVal, passVal) {
+              var userHidden = document.getElementById('ContentPlaceHolder_txtLoginV');
+              var passHidden = document.getElementById('ContentPlaceHolder_txtSenhaV');
+              if (userVal) {
+                setNativeValue(userField, userVal);
+                if (userHidden) {
+                  userHidden.value = userVal;
+                  userHidden.setAttribute('value', userVal);
+                }
+              }
+              if (passVal) {
+                setNativeValue(passField, passVal);
+                if (passHidden) {
+                  passHidden.value = passVal;
+                  passHidden.setAttribute('value', passVal);
+                }
+              }
+            }
+
             function performAutoLogin() {
               if (window.__pfAutoLoginAttempted) return;
               hideCookiePopup();
@@ -1710,8 +1860,7 @@ async function startServer() {
               if (alertaText.length > 0) {
                 window.__pfAutoLoginAttempted = true;
                 btn.disabled = false;
-                if (user) setNativeValue(userField, user);
-                if (pass) setNativeValue(passField, pass);
+                syncLgPortalValues(userField, passField, user, pass);
 
                 var retryKey = 'pf_auto_retry_' + ${activeSidJson};
                 var prevRetries = 0;
@@ -1760,8 +1909,7 @@ async function startServer() {
                       clearInterval(retryTick);
                       setFloatingBanner('🔐 Clicando em Entrar novamente...', '#facc15');
                       btn.disabled = false;
-                      if (user) setNativeValue(userField, user);
-                      if (pass) setNativeValue(passField, pass);
+                      syncLgPortalValues(userField, passField, user, pass);
                       btn.click();
                       setTimeout(function() {
                         if (btn) btn.disabled = false;
@@ -1776,28 +1924,18 @@ async function startServer() {
 
               window.__pfAutoLoginAttempted = true;
 
-              setNativeValue(userField, user);
-              setNativeValue(passField, pass);
-
+              syncLgPortalValues(userField, passField, user, pass);
               setFloatingBanner('🔐 Login e senha preenchidos automaticamente! Entrando no Portal Nossa Gente...', '#facc15');
 
-              // Aguarda __doPostBack e theForm do ASP.NET estarem 100% prontos antes de disparar um único envio
+              // Clica em btnEntrar para executar Submit(e) nativo da LG + __doPostBack
               var waitCount = 0;
               var waitTimer = setInterval(function() {
                 waitCount++;
                 var formReady = typeof window.__doPostBack === 'function' && (window.theForm || document.getElementById('form1'));
-                if (formReady && waitCount >= 2) {
+                if ((formReady && waitCount >= 2) || waitCount > 25) {
                   clearInterval(waitTimer);
                   if (!btn.disabled) {
-                    btn.disabled = true;
-                    window.__doPostBack('ctl00$ContentPlaceHolder$btnEntrar', '');
-                    setTimeout(function() {
-                      if (btn) btn.disabled = false;
-                    }, 6000);
-                  }
-                } else if (waitCount > 25) {
-                  clearInterval(waitTimer);
-                  if (!btn.disabled) {
+                    syncLgPortalValues(userField, passField, user, pass);
                     btn.click();
                     setTimeout(function() {
                       if (btn) btn.disabled = false;

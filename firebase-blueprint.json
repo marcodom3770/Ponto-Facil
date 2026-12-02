@@ -1,0 +1,265 @@
+{
+  "entities": {
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "User non-PII schedule, automation, overlay, and visual preferences.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workDays": {
+          "type": "array",
+          "description": "Allowed weekdays (0-6, max 7 entries)"
+        },
+        "workStart": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^[0-9]{2}:[0-9]{2}$"
+        },
+        "workEnd": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^[0-9]{2}:[0-9]{2}$"
+        },
+        "lunchDurationMinutes": {
+          "type": "number"
+        },
+        "cltToleranceEnabled": {
+          "type": "boolean"
+        },
+        "baselineInitialMinutes": {
+          "type": "number"
+        },
+        "baselineStartDateRaw": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "autoLunchReturnEnabled": {
+          "type": "boolean"
+        },
+        "autoLunchReturnMode": {
+          "type": "string",
+          "enum": ["real", "simulado"]
+        },
+        "autoOpenOverlay": {
+          "type": "boolean"
+        },
+        "workloadAlertEnabled": {
+          "type": "boolean"
+        },
+        "hourlyBankReminderEnabled": {
+          "type": "boolean"
+        },
+        "themeColor": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "isDarkMode": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "workDays", "workStart", "workEnd", "lunchDurationMinutes", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII profile metadata strictly readable and writable by the owner.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "portalUser": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "createdAt", "updatedAt"]
+    },
+    "PunchEntry": {
+      "title": "PunchEntry",
+      "description": "Individual time-punch record synchronized across user devices.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "time": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 8,
+          "pattern": "^[0-9]{2}:[0-9]{2}(:[0-9]{2})?$"
+        },
+        "shortTime": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^[0-9]{2}:[0-9]{2}$"
+        },
+        "dateStr": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "rawDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "isLunch": {
+          "type": "boolean"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["entrada", "almoco_ida", "almoco_volta", "saida", "avulso"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["confirmado", "simulado", "falha"]
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "id", "time", "shortTime", "dateStr", "rawDate", "isLunch", "type", "status", "createdAt", "updatedAt"]
+    },
+    "ScheduledJob": {
+      "title": "ScheduledJob",
+      "description": "Programmed automatic punch schedule synchronized across devices.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "targetTime": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^[0-9]{2}:[0-9]{2}$"
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "punchMode": {
+          "type": "string",
+          "enum": ["real", "simulado"]
+        },
+        "recurrence": {
+          "type": "string",
+          "enum": ["once", "daily"]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "targetEpoch": {
+          "type": "number"
+        },
+        "lastRunDateRaw": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "running", "completed", "failed"]
+        },
+        "lastError": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "executedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "id", "targetTime", "punchMode", "recurrence", "enabled", "targetEpoch", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "User-scoped configuration and schedule preferences (non-PII)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Strictly private PII document (docId='info') isolated from settings."
+    },
+    "/users/{userId}/punches/{punchId}": {
+      "schema": { "$ref": "#/entities/PunchEntry" },
+      "description": "Time-punch records owned by userId."
+    },
+    "/users/{userId}/scheduledJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/ScheduledJob" },
+      "description": "Scheduled automatic punch jobs owned by userId."
+    }
+  }
+}

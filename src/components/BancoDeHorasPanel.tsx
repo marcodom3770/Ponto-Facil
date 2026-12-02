@@ -48,6 +48,7 @@ interface BancoDeHorasPanelProps {
   onImportBackup?: (file: File, mode?: BackupImportMode) => void;
   themeColor: ThemeColor;
   isDarkMode: boolean;
+  firebaseSyncNode?: React.ReactNode;
 }
 
 type DayFilter = 'all' | 'included' | 'extra' | 'simulated';
@@ -73,6 +74,7 @@ export const BancoDeHorasPanel: React.FC<BancoDeHorasPanelProps> = ({
   onClearSimulated,
   onExportBackup,
   onImportBackup,
+  firebaseSyncNode,
 }) => {
   const [showConfig, setShowConfig] = useState(false);
   const [showBaselineEditor, setShowBaselineEditor] = useState(false);
@@ -895,6 +897,9 @@ export const BancoDeHorasPanel: React.FC<BancoDeHorasPanelProps> = ({
           </button>
         </div>
       )}
+
+      {/* Cloud Firebase Sync Card */}
+      {firebaseSyncNode && <div className="mb-6 pf-no-print">{firebaseSyncNode}</div>}
 
       {/* Recent Days Visual Comparison Bar Chart */}
       {recentChartDays.length > 0 && (

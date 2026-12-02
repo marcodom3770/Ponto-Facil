@@ -118,6 +118,7 @@ interface SettingsModalProps {
   onExportBackup?: () => void;
   onImportBackup?: (file: File, mode?: BackupImportMode) => void;
   onNotificationStatusChange?: (status: MobileNotificationStatus) => void;
+  firebaseSyncNode?: React.ReactNode;
 }
 
 const VIBRANT_COLORS = CURATED_THEME_PALETTES.filter((c) => c.group === 'vibrant');
@@ -181,6 +182,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onExportBackup,
   onImportBackup,
   onNotificationStatusChange,
+  firebaseSyncNode,
 }) => {
   const [localUsuario, setLocalUsuario] = useState(usuario);
   const [localSenha, setLocalSenha] = useState(senha);
@@ -1064,6 +1066,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {bookmarkletCode}
             </div>
           </div>
+
+          {/* FIREBASE CLOUD SYNC */}
+          {firebaseSyncNode}
 
           {/* EXPORTAR & IMPORTAR .JSON (TRANSFERIR ENTRE DISPOSITIVOS) */}
           {(onExportBackup || onImportBackup) && (
