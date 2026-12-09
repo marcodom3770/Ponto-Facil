@@ -11,6 +11,7 @@ import {
   ScheduledLunchPush,
 } from './src/utils/web-push-server';
 import { buildAndroidNativeWrapperZip } from './src/utils/android-wrapper';
+import { buildProjectSourceZip } from './src/utils/project-zip';
 import {
   buildPortalLoginFormBody,
   createUserKeyHash,
@@ -877,6 +878,22 @@ async function startServer() {
     res.setHeader('Content-Disposition', 'attachment; filename="PontoFacilAndroid.zip"');
     res.setHeader('Content-Length', String(zipBuffer.length));
     return res.send(zipBuffer);
+  });
+
+  app.get('/api/project/download-zip', (_req, res) => {
+    try {
+      const zipBuffer = buildProjectSourceZip(__dirname);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="PontoFacil-WebApp-Completo.zip"');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      return res.send(zipBuffer);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        success: false,
+        error: err instanceof Error ? err.message : 'Erro ao compactar arquivos do projeto.',
+      });
+    }
   });
 
   // ── CLOUD SCHEDULED AUTO-PUNCH & OFFLINE FALLBACK SCHEDULER ───────────────

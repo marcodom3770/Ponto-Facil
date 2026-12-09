@@ -28,6 +28,7 @@ import {
   Upload,
   Scale,
   FileJson,
+  FolderArchive,
 } from 'lucide-react';
 import {
   ThemeColor,
@@ -1150,6 +1151,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </>
                 )}
+
+                <a
+                  href="/api/project/download-zip"
+                  download="PontoFacil-WebApp-Completo.zip"
+                  data-testid="download-project-zip-link"
+                  className="inline-flex items-center gap-2 px-4 py-2.5 pf-surface border pf-border hover:pf-border-accent rounded-xl text-xs font-bold transition cursor-pointer"
+                >
+                  <FolderArchive className="w-4 h-4 pf-text-accent" />
+                  <span>Baixar Código-Fonte (.zip)</span>
+                </a>
               </div>
             </div>
           )}
