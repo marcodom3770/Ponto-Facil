@@ -24,6 +24,10 @@ export type ThemeColor =
   | 'orange'
   | 'teal'
   | 'pink'
+  | 'cyan'
+  | 'lime'
+  | 'magenta'
+  | 'coral'
   | 'onyx'
   | 'graphite'
   | 'navy'
@@ -32,6 +36,10 @@ export type ThemeColor =
   | 'indigo'
   | 'espresso'
   | 'petrol'
+  | 'cobalt'
+  | 'plum'
+  | 'crimson'
+  | 'ocean'
   | 'custom';
 
 export interface ThemePaletteItem {
@@ -43,12 +51,16 @@ export interface ThemePaletteItem {
 }
 
 export const CURATED_THEME_PALETTES: ThemePaletteItem[] = [
-  // Cores Vibrantes (Clássicas)
+  // Cores Vibrantes (Clássicas + Novas)
   { id: 'yellow', name: 'Amarelo', hex: '#eab308', darkHex: '#facc15', group: 'vibrant' },
   { id: 'green', name: 'Verde', hex: '#059669', darkHex: '#10b981', group: 'vibrant' },
   { id: 'blue', name: 'Azul', hex: '#0284c7', darkHex: '#38bdf8', group: 'vibrant' },
+  { id: 'cyan', name: 'Ciano', hex: '#0891b2', darkHex: '#22d3ee', group: 'vibrant' },
+  { id: 'lime', name: 'Lima', hex: '#65a30d', darkHex: '#a3e635', group: 'vibrant' },
   { id: 'red', name: 'Vermelho', hex: '#dc2626', darkHex: '#ef4444', group: 'vibrant' },
+  { id: 'coral', name: 'Coral', hex: '#e11d48', darkHex: '#fb7185', group: 'vibrant' },
   { id: 'purple', name: 'Roxo', hex: '#7c3aed', darkHex: '#a855f7', group: 'vibrant' },
+  { id: 'magenta', name: 'Magenta', hex: '#c026d3', darkHex: '#e879f9', group: 'vibrant' },
   { id: 'orange', name: 'Laranja', hex: '#ea580c', darkHex: '#fb923c', group: 'vibrant' },
   { id: 'teal', name: 'Turquesa', hex: '#0d9488', darkHex: '#2dd4bf', group: 'vibrant' },
   { id: 'pink', name: 'Rosa', hex: '#db2777', darkHex: '#f472b6', group: 'vibrant' },
@@ -56,19 +68,29 @@ export const CURATED_THEME_PALETTES: ThemePaletteItem[] = [
   { id: 'onyx', name: 'Ônix', hex: '#0f172a', darkHex: '#e2e8f0', group: 'dark-light' },
   { id: 'graphite', name: 'Grafite', hex: '#334155', darkHex: '#94a3b8', group: 'dark-light' },
   { id: 'navy', name: 'Marinho', hex: '#1e3a8a', darkHex: '#60a5fa', group: 'dark-light' },
+  { id: 'cobalt', name: 'Cobalto', hex: '#1d4ed8', darkHex: '#3b82f6', group: 'dark-light' },
+  { id: 'ocean', name: 'Oceano', hex: '#0c4a6e', darkHex: '#38bdf8', group: 'dark-light' },
   { id: 'forest', name: 'Musgo', hex: '#14532d', darkHex: '#4ade80', group: 'dark-light' },
   { id: 'wine', name: 'Vinho', hex: '#881337', darkHex: '#fb7185', group: 'dark-light' },
+  { id: 'crimson', name: 'Carmim', hex: '#7f1d1d', darkHex: '#f87171', group: 'dark-light' },
   { id: 'indigo', name: 'Índigo', hex: '#312e81', darkHex: '#818cf8', group: 'dark-light' },
+  { id: 'plum', name: 'Ameixa', hex: '#581c87', darkHex: '#c084fc', group: 'dark-light' },
   { id: 'espresso', name: 'Café', hex: '#451a03', darkHex: '#f59e0b', group: 'dark-light' },
   { id: 'petrol', name: 'Petróleo', hex: '#115e59', darkHex: '#2dd4bf', group: 'dark-light' },
 ];
 export type ThemeMode = 'dark' | 'light';
 export type BackgroundStyle =
-  | 'matrix'
+  | 'color_rain'
+  | 'lightning'
   | 'constellation'
   | 'waves'
+  | 'prism_waves'
   | 'hexgrid'
   | 'starfield'
+  | 'meteors'
+  | 'fireflies'
+  | 'radar'
+  | 'matrix'
   | 'grid'
   | 'aurora'
   | 'minimal';
@@ -699,6 +721,53 @@ export function computeCustomAccentTokens(hex: string, isDark: boolean): CustomA
     accentSoft: `rgba(${r}, ${g}, ${b}, ${isDark ? 0.14 : 0.12})`,
     accentBorder: `rgba(${r}, ${g}, ${b}, 0.36)`,
     accentGlow: `rgba(${r}, ${g}, ${b}, 0.28)`,
+  };
+}
+
+export interface ResolvedThemeHexSnapshot {
+  themeColor: ThemeColor;
+  themeName: string;
+  accentHex: string;
+  accentFgHex: string;
+  bgHex: string;
+  surfaceHex: string;
+  surfaceMutedHex: string;
+  textHex: string;
+  textSecondaryHex: string;
+  isDarkMode: boolean;
+}
+
+export function resolveThemeHexSnapshot(
+  themeColor: ThemeColor,
+  customAccentHex: string,
+  isDarkMode: boolean
+): ResolvedThemeHexSnapshot {
+  const palette = CURATED_THEME_PALETTES.find((p) => p.id === themeColor);
+  const rawHex =
+    themeColor === 'custom'
+      ? normalizeHex(customAccentHex)
+      : palette
+        ? isDarkMode
+          ? palette.darkHex
+          : palette.hex
+        : isDarkMode
+          ? '#facc15'
+          : '#eab308';
+  const [r, g, b] = hexToRgbTuple(rawHex);
+  const lum = relativeLuminance(r, g, b);
+  const accentFgHex = lum > 0.44 ? '#09090b' : '#ffffff';
+
+  return {
+    themeColor,
+    themeName: palette ? palette.name : normalizeHex(customAccentHex).toUpperCase(),
+    accentHex: rawHex.toLowerCase(),
+    accentFgHex,
+    bgHex: isDarkMode ? '#07090d' : '#f1f4f9',
+    surfaceHex: isDarkMode ? '#11141c' : '#ffffff',
+    surfaceMutedHex: isDarkMode ? '#181d28' : '#e8eef6',
+    textHex: isDarkMode ? '#f8fafc' : '#0b1120',
+    textSecondaryHex: isDarkMode ? '#cbd5e1' : '#334155',
+    isDarkMode,
   };
 }
 

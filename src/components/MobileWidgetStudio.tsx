@@ -54,9 +54,14 @@ interface MobileWidgetStudioProps {
   overlaySnapshot: LiveOverlaySnapshot;
   overlayConfig: OverlayReminderConfig;
   hourlyRemainingSeconds: number;
+  activeThemeHex: string;
+  activeThemeName: string;
+  activeBackgroundLabel: string;
   companionCode: string;
   companionStatus: {
     syncing: boolean;
+    connected?: boolean;
+    notificationsDelegated?: boolean;
     eventSeq?: number;
     lastSyncEpoch?: number;
     lastAckEpoch?: number | null;
@@ -85,6 +90,9 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
   overlaySnapshot,
   overlayConfig,
   hourlyRemainingSeconds,
+  activeThemeHex,
+  activeThemeName,
+  activeBackgroundLabel,
   companionCode,
   companionStatus,
   onRegenerateCompanionCode,
@@ -263,17 +271,63 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
 
       {/* Status Sobreposto & Lembretes em Tempo Real */}
       <div className="pf-surface border pf-border-accent pf-card-radius p-5 sm:p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
-            <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider pf-text-accent">
-              <Layers className="w-4 h-4" />
-              <span>Status Sobreposto &amp; Lembretes em Tempo Real</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider pf-text-accent">
+                <Layers className="w-4 h-4" />
+                <span>Status Sobreposto &amp; Lembretes em Tempo Real</span>
+              </div>
+              <span
+                data-testid="companion-standby-badge"
+                className={`text-[10px] font-mono font-bold px-2 py-0.5 pf-control-radius border ${
+                  overlaySnapshot.hasFirstPunchToday
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                    : 'pf-surface-muted pf-text-muted pf-border'
+                }`}
+              >
+                {overlaySnapshot.hasFirstPunchToday
+                  ? 'Monitoramento Ativo'
+                  : 'Standby · Aguardando 1ª marcação'}
+              </span>
             </div>
             <p className="text-xs pf-text-muted mt-1">
-              Acompanhe volta do almoço, conclusão da carga horária do dia e lembrete a cada 1 hora do Banco de Horas atualizado ao vivo.
+              O App Companion aguarda a 1ª marcação do dia em standby; após bater o 1º ponto, exibe tempo restante da carga (recalculado após o almoço), sobreposição automática no almoço e banco de horas a cada 1h.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {/* Detalhado vs Simplificado Mode Switcher */}
+            <div
+              className="inline-flex p-1 pf-surface-muted border pf-border pf-control-radius"
+              role="group"
+              aria-label="Modo da sobreposição na tela"
+            >
+              <button
+                type="button"
+                data-testid="overlay-mode-detailed"
+                onClick={() => onUpdateOverlayConfig({ overlayMode: 'detailed' })}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                  overlayConfig.overlayMode !== 'simplified'
+                    ? 'pf-btn-accent'
+                    : 'pf-text-muted hover:opacity-90'
+                }`}
+              >
+                Detalhado
+              </button>
+              <button
+                type="button"
+                data-testid="overlay-mode-simplified"
+                onClick={() => onUpdateOverlayConfig({ overlayMode: 'simplified' })}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                  overlayConfig.overlayMode === 'simplified'
+                    ? 'pf-btn-accent'
+                    : 'pf-text-muted hover:opacity-90'
+                }`}
+              >
+                Simplificado
+              </button>
+            </div>
+
             <button
               type="button"
               onClick={onOpenFloatingMiniWidget}
@@ -296,17 +350,23 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
         {/* 3 Live Status Cards */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div className="pf-surface-muted border pf-border pf-control-radius p-3.5 space-y-1">
-            <div className="text-[10px] font-bold uppercase tracking-wider pf-text-muted">
-              Carga Horária do Dia
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-bold uppercase tracking-wider pf-text-muted">
+                Carga Restante Hoje
+              </span>
+              <span className="text-[10px] font-mono font-bold pf-text-accent tabular-nums">
+                {overlaySnapshot.workloadPercent}%
+              </span>
             </div>
             <div
+              data-testid="remaining-workload-readout"
               className={`text-sm font-extrabold font-mono tabular-nums ${
                 overlaySnapshot.isWorkloadReached
                   ? 'text-emerald-600 dark:text-emerald-400'
                   : 'pf-text-accent'
               }`}
             >
-              {overlaySnapshot.workloadPercent}% concluído
+              {overlaySnapshot.remainingWorkFormatted}
             </div>
             <div className="text-[11px] pf-text-secondary leading-snug">
               {overlaySnapshot.workloadStatusText}
@@ -347,10 +407,10 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
           </div>
         </div>
 
-        {/* Toggles for Overlay + Alerts */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
+        {/* Toggles for Overlay + Alerts + Notification Delegation */}
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
           <label className="pf-surface-muted border pf-border pf-control-radius px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer text-xs">
-            <span className="font-semibold">Sobreposição ao vivo (APK / PiP)</span>
+            <span className="font-semibold">Sobreposição automática</span>
             <input
               type="checkbox"
               checked={overlayConfig.autoOpenOverlay}
@@ -380,6 +440,38 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
               className="accent-[var(--pf-accent)] w-4 h-4 cursor-pointer"
             />
           </label>
+
+          <label className="pf-surface-muted border pf-border pf-control-radius px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer text-xs">
+            <span className="font-semibold">Silenciar web se Companion ativo</span>
+            <input
+              type="checkbox"
+              data-testid="toggle-suppress-web-notifications"
+              checked={overlayConfig.suppressWebWhenCompanionActive}
+              onChange={(e) =>
+                onUpdateOverlayConfig({ suppressWebWhenCompanionActive: e.target.checked })
+              }
+              className="accent-[var(--pf-accent)] w-4 h-4 cursor-pointer"
+            />
+          </label>
+        </div>
+
+        {/* Notification Delegation Status Strip */}
+        <div className="pf-surface-muted border pf-border pf-control-radius px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <span className="pf-text-secondary">
+            <strong>Roteamento de Notificações:</strong>{' '}
+            {companionStatus.notificationsDelegated
+              ? 'Delegado ao App Companion Android (notificações do navegador silenciadas para evitar duplicidade).'
+              : 'Notificações ativas neste navegador / Web Push (e espelhadas ao Companion quando conectado).'}
+          </span>
+          <span className="inline-flex items-center gap-1.5 font-mono font-bold text-[10px] pf-text-accent">
+            <span
+              className="w-2.5 h-2.5 rounded-full border border-black/20"
+              style={{ backgroundColor: activeThemeHex }}
+            />
+            <span>
+              Tema Sync: {activeThemeName} · {activeBackgroundLabel}
+            </span>
+          </span>
         </div>
       </div>
 
@@ -746,22 +838,24 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
                     3. App Companion Android (Notificações, Sobreposição &amp; Widget)
                   </h4>
                   <p className="text-xs pf-text-muted">
-                    App nativo sem navegador interno: recebe suas batidas deste App Web em tempo real, abre a sobreposição automática na tela durante todo o almoço e redireciona você de volta ao App Web na hora de bater o ponto.
+                    Extensão nativa do App Web para Android: herda automaticamente seu tema e fundo animado configurados no Estúdio Visual, permanece em standby até a 1ª batida do dia, abre a sobreposição automática no almoço (Detalhado ou Simplificado), soma o tempo restante após o retorno e assume as notificações quando conectado.
                   </p>
                 </div>
               </div>
               <span
                 className={`text-[10px] font-mono font-bold px-2 py-0.5 pf-control-radius shrink-0 border ${
-                  companionStatus.lastAckEpoch
+                  companionStatus.connected || companionStatus.lastAckEpoch
                     ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
                     : 'pf-bg-accent-soft pf-text-accent border pf-border-accent'
                 }`}
               >
-                {companionStatus.lastAckEpoch
-                  ? `Vinculado · ${companionStatus.lastDeviceLabel || 'Android'}`
-                  : companionStatus.eventSeq
-                    ? `Pronto · Seq #${companionStatus.eventSeq}`
-                    : 'Companion Nativo'}
+                {companionStatus.connected
+                  ? `Online · ${companionStatus.lastDeviceLabel || 'Android'}`
+                  : companionStatus.lastAckEpoch
+                    ? `Vinculado · ${companionStatus.lastDeviceLabel || 'Android'}`
+                    : companionStatus.eventSeq
+                      ? `Pronto · Seq #${companionStatus.eventSeq}`
+                      : 'Companion Nativo'}
               </span>
             </div>
 

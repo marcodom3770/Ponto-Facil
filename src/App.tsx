@@ -53,6 +53,7 @@ import {
   PortalFlowMode,
   normalizePortalMarcacoes,
   computeCustomAccentTokens,
+  resolveThemeHexSnapshot,
   maskCredentialDisplay,
   findIncompleteWorkDays,
   buildWidgetPayload,
@@ -156,6 +157,7 @@ import {
 import {
   CompanionStatePayload,
   generateCompanionCode,
+  isCompanionHandlingNotifications,
   normalizeCompanionCode,
 } from './utils/companion-bridge';
 
@@ -310,12 +312,29 @@ export default function App() {
   });
   const [companionStatus, setCompanionStatus] = useState<{
     syncing: boolean;
+    connected?: boolean;
     eventSeq?: number;
     lastSyncEpoch?: number;
     lastAckEpoch?: number | null;
     lastDeviceLabel?: string | null;
     error?: string;
-  }>({ syncing: false });
+  }>({ syncing: false, connected: false });
+
+  const companionHandlingNotifications = useMemo(
+    () =>
+      isCompanionHandlingNotifications({
+        lastAckEpoch: companionStatus.lastAckEpoch ?? null,
+        sseConnected: Boolean(companionStatus.connected),
+        suppressWebWhenCompanionActive: overlayReminderConfig.suppressWebWhenCompanionActive,
+      }),
+    [
+      companionStatus.lastAckEpoch,
+      companionStatus.connected,
+      overlayReminderConfig.suppressWebWhenCompanionActive,
+    ]
+  );
+  const companionHandlingNotificationsRef = useRef<boolean>(companionHandlingNotifications);
+  companionHandlingNotificationsRef.current = companionHandlingNotifications;
   const processedCloudExecIdsRef = useRef<string[]>([]);
   const lastPunchSuccessEpochRef = useRef<number>(0);
   const initialCloudPullDoneRef = useRef<boolean>(false);
@@ -893,11 +912,13 @@ export default function App() {
       startAlarmLoop(alarmSoundId);
       setShowAlarmModal(true);
       const durLabel = durationMins === 60 ? '1 hora' : `${durationMins} min`;
-      fireMobileAlarmNotificationNow(durationMins);
-      triggerSystemNotification(
-        `⏰ Intervalo de Almoço Concluído (${durLabel})!`,
-        'Hora de retornar! Deseja abrir o portal e bater o ponto de retorno agora?'
-      );
+      if (!companionHandlingNotificationsRef.current) {
+        fireMobileAlarmNotificationNow(durationMins);
+        triggerSystemNotification(
+          `⏰ Intervalo de Almoço Concluído (${durLabel})!`,
+          'Hora de retornar! Deseja abrir o portal e bater o ponto de retorno agora?'
+        );
+      }
     },
     [alarmSoundId, autoPunchConfig.autoLunchReturnEnabled]
   );
@@ -1022,8 +1043,15 @@ export default function App() {
     [overlaySnapshot, overlayReminderConfig, currentDate, todayRawStr]
   );
 
+  const lastLocalOverlayModeChangeRef = useRef<number>(0);
+  const currentOverlayModeRef = useRef(overlayReminderConfig.overlayMode);
+  currentOverlayModeRef.current = overlayReminderConfig.overlayMode;
+
   const handleUpdateOverlayConfig = useCallback(
     (patch: Partial<OverlayReminderConfig>) => {
+      if (patch.overlayMode !== undefined) {
+        lastLocalOverlayModeChangeRef.current = Date.now();
+      }
       setOverlayReminderConfig((prev) => {
         const next = { ...prev, ...patch };
         persistConfigPatch({ overlayReminderConfig: next });
@@ -1041,8 +1069,10 @@ export default function App() {
     const body = `${overlaySnapshot.workloadStatusText} • Hoje: ${overlaySnapshot.todayDeltaFormatted}`;
     showTimedToast(`${title} (${overlaySnapshot.workloadStatusText})`);
     playPunchSuccessSound();
-    void fireMobileHourlyBankReminder(title, body);
-    triggerSystemNotification(title, body);
+    if (!companionHandlingNotificationsRef.current) {
+      void fireMobileHourlyBankReminder(title, body);
+      triggerSystemNotification(title, body);
+    }
   }, [handleUpdateOverlayConfig, overlaySnapshot, showTimedToast]);
 
   // Evaluate workload completion + 1-hour Banco de Horas triggers automatically
@@ -1059,8 +1089,10 @@ export default function App() {
       const body = `Você completou sua carga diária (${overlaySnapshot.workloadStatusText}). Banco atual: ${overlaySnapshot.liveBankFormatted}.`;
       showTimedToast(`✅ Carga horária de hoje 100% atingida! Banco: ${overlaySnapshot.liveBankFormatted}`);
       playPunchSuccessSound();
-      void fireMobileWorkloadReachedNotification(title, body);
-      triggerSystemNotification(title, body);
+      if (!companionHandlingNotificationsRef.current) {
+        void fireMobileWorkloadReachedNotification(title, body);
+        triggerSystemNotification(title, body);
+      }
       if (overlayReminderConfig.autoOpenOverlay && typeof window !== 'undefined') {
         setShowFloatingMiniWidget(true);
       }
@@ -1071,8 +1103,10 @@ export default function App() {
       const title = `⏱️ Banco de Horas Agora: ${overlaySnapshot.liveBankFormatted}`;
       const body = `Carga: ${overlaySnapshot.workloadStatusText} • Almoço: ${overlaySnapshot.lunchStatusText} • Hoje: ${overlaySnapshot.todayDeltaFormatted}`;
       showTimedToast(`${title} • Carga: ${overlaySnapshot.workloadPercent}%`);
-      void fireMobileHourlyBankReminder(title, body);
-      triggerSystemNotification(title, body);
+      if (!companionHandlingNotificationsRef.current) {
+        void fireMobileHourlyBankReminder(title, body);
+        triggerSystemNotification(title, body);
+      }
     }
   }, [
     currentDate,
@@ -1131,7 +1165,10 @@ export default function App() {
   const lastServerRemSyncKeyRef = useRef<string>('');
   useEffect(() => {
     if (!isConfigured) return;
-    if (!overlayReminderConfig.workloadAlertEnabled && !overlayReminderConfig.hourlyBankReminderEnabled) {
+    if (
+      companionHandlingNotifications ||
+      (!overlayReminderConfig.workloadAlertEnabled && !overlayReminderConfig.hourlyBankReminderEnabled)
+    ) {
       if (lastServerRemSyncKeyRef.current !== 'off') {
         lastServerRemSyncKeyRef.current = 'off';
         void cancelServerStatusReminders();
@@ -1164,6 +1201,7 @@ export default function App() {
     });
   }, [
     isConfigured,
+    companionHandlingNotifications,
     todayPunches.length,
     overlayReminderConfig.workloadAlertEnabled,
     overlayReminderConfig.hourlyBankReminderEnabled,
@@ -1178,7 +1216,7 @@ export default function App() {
   // Sync live daily punch widget + Document PiP window cleanly via textContent (no raw HTML injection)
   useEffect(() => {
     const payload = buildWidgetPayload(todayPunches, workSchedule, currentDate, privacyMode);
-    if (widgetPinned) {
+    if (widgetPinned && !companionHandlingNotifications) {
       syncMobileTodayWidget(
         {
           ...payload,
@@ -1210,6 +1248,7 @@ export default function App() {
     todayPunches,
     workSchedule,
     widgetPinned,
+    companionHandlingNotifications,
     privacyMode,
     currentTime,
     currentDate,
@@ -1364,6 +1403,22 @@ export default function App() {
     const updated = [newRecord, ...punches];
     setPunches(updated);
     localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(updated));
+    if (
+      lunchActive &&
+      (punch.type === 'almoco_volta' ||
+        (punch.rawDate === todayRawStr && todayPunches.length >= 2))
+    ) {
+      stopAlarmLoop();
+      stopLunchBackgroundKeepAlive();
+      setShowAlarmModal(false);
+      setLunchActive(false);
+      setLunchStartEpoch(null);
+      setLunchTargetEpoch(null);
+      clearMobileLunchNotification();
+      void cancelServerLunchPush();
+      cancelAndroidNativeLunchAlarm();
+      localStorage.removeItem(STORAGE_KEYS.ACTIVE_LUNCH);
+    }
     if (firebaseUser?.emailVerified) {
       void upsertPunchToFirestore(firebaseUser.uid, newRecord).catch((err) => {
         setFirebaseError(err instanceof Error ? err.message : String(err));
@@ -1744,6 +1799,18 @@ export default function App() {
 
       lastPunchSuccessEpochRef.current = Date.now();
       setPunchError(null);
+      if (lunchActive && normalized.length >= 3) {
+        stopAlarmLoop();
+        stopLunchBackgroundKeepAlive();
+        setShowAlarmModal(false);
+        setLunchActive(false);
+        setLunchStartEpoch(null);
+        setLunchTargetEpoch(null);
+        clearMobileLunchNotification();
+        void cancelServerLunchPush();
+        cancelAndroidNativeLunchAlarm();
+        localStorage.removeItem(STORAGE_KEYS.ACTIVE_LUNCH);
+      }
       const todayRaw = formatLocalRawDate(currentDate);
       setPunches((prev) => {
         const todayExistingTimes = new Set(
@@ -1781,7 +1848,7 @@ export default function App() {
         return updated;
       });
     },
-    [currentDate, currentDateStr]
+    [currentDate, currentDateStr, lunchActive]
   );
 
   const handleConfirmPunchFromX = useCallback(
@@ -1802,6 +1869,7 @@ export default function App() {
       setPunchError(null);
       const isSimulated = typeof options === 'boolean' ? options : Boolean(options?.isSimulated);
       const isAuto = typeof options === 'object' ? Boolean(options?.isAuto) : false;
+      const wasLunchActive = lunchActive;
       const skipLunchPrompt =
         typeof options === 'object'
           ? Boolean(options?.skipLunchPrompt) || skipNextLunchPromptRef.current
@@ -1817,6 +1885,20 @@ export default function App() {
       const shortT = formatShortTime(punchDate);
       const todayRaw = formatLocalRawDate(punchDate);
       const dateStr = formatDateBrazilian(punchDate);
+
+      if (wasLunchActive) {
+        stopAlarmLoop();
+        stopLunchBackgroundKeepAlive();
+        setShowAlarmModal(false);
+        setLunchActive(false);
+        setLunchStartEpoch(null);
+        setLunchTargetEpoch(null);
+        clearMobileLunchNotification();
+        void cancelServerLunchPush();
+        cancelAndroidNativeLunchAlarm();
+        localStorage.removeItem(STORAGE_KEYS.ACTIVE_LUNCH);
+        showTimedToast('🍽️ Retorno do almoço registrado — sobreposição encerrada e carga recalculada!');
+      }
 
       setPunches((prev) => {
         const existingToday = prev.filter((p) => {
@@ -1905,11 +1987,11 @@ export default function App() {
       } catch {}
       setLastPunchTime(recordedTime);
       setLastPunchEpoch(punchDate.getTime());
-      if (!skipLunchPrompt) {
+      if (!skipLunchPrompt && !wasLunchActive) {
         setShowLunchPrompt(true);
       }
     },
-    [usuario, autoPunchConfig.cloudServerUrl]
+    [usuario, autoPunchConfig.cloudServerUrl, lunchActive, showTimedToast]
   );
 
   const handleInitiatePunch = useCallback(
@@ -2103,12 +2185,14 @@ export default function App() {
                 ? '✅ Retorno do almoço batido automaticamente no Portal!'
                 : `✅ Ponto programado das ${params.targetTime || ''} batido automaticamente!`
             );
-            triggerSystemNotification(
-              '✅ Ponto Automático Confirmado!',
-              skipPrompt
-                ? 'Seu retorno do almoço foi registrado no Portal Nossa Gente.'
-                : `Horário ${params.targetTime || ''} registrado no Portal Nossa Gente.`
-            );
+            if (!companionHandlingNotificationsRef.current) {
+              triggerSystemNotification(
+                '✅ Ponto Automático Confirmado!',
+                skipPrompt
+                  ? 'Seu retorno do almoço foi registrado no Portal Nossa Gente.'
+                  : `Horário ${params.targetTime || ''} registrado no Portal Nossa Gente.`
+              );
+            }
             return { success: true };
           }
 
@@ -2560,8 +2644,10 @@ export default function App() {
     setExpectedEndTimeStr(endStr);
 
     startLunchBackgroundKeepAlive(endStr);
-    startMobileLunchNotification(startMinuteEpoch, duration, endStr, targetEpoch);
-    void scheduleServerLunchPush(targetEpoch, duration, endStr);
+    if (!companionHandlingNotificationsRef.current) {
+      startMobileLunchNotification(startMinuteEpoch, duration, endStr, targetEpoch);
+      void scheduleServerLunchPush(targetEpoch, duration, endStr);
+    }
     scheduleAndroidNativeLunchAlarm(targetEpoch, endStr);
 
     if (autoPunchConfig.autoLunchReturnEnabled) {
@@ -2626,8 +2712,10 @@ export default function App() {
     );
 
     startLunchBackgroundKeepAlive(newEndStr);
-    startMobileLunchNotification(fakeStart, lunchDurationMinutes, newEndStr, demoTarget);
-    void scheduleServerLunchPush(demoTarget, lunchDurationMinutes, newEndStr);
+    if (!companionHandlingNotificationsRef.current) {
+      startMobileLunchNotification(fakeStart, lunchDurationMinutes, newEndStr, demoTarget);
+      void scheduleServerLunchPush(demoTarget, lunchDurationMinutes, newEndStr);
+    }
     scheduleAndroidNativeLunchAlarm(demoTarget, newEndStr);
     if (autoPunchConfig.autoLunchReturnEnabled) {
       void syncAutoPunchToServer(autoPunchConfig, {
@@ -2799,6 +2887,31 @@ export default function App() {
     matrixOpacity: activeMatrixOpacity,
   };
 
+  const resolvedThemeSnapshot = useMemo(
+    () => resolveThemeHexSnapshot(activeThemeColor, activeCustomHex, activeIsDarkMode),
+    [activeThemeColor, activeCustomHex, activeIsDarkMode]
+  );
+
+  const activeBackgroundLabel = useMemo(() => {
+    const labels: Record<BackgroundStyle, string> = {
+      color_rain: 'Chuva de Cores',
+      lightning: 'Raio & Tempestade',
+      constellation: 'Constelação',
+      waves: 'Ondas Neon',
+      prism_waves: 'Ondas Prismáticas',
+      hexgrid: 'Malha Hexagonal',
+      starfield: 'Nebulosa & Estrelas',
+      meteors: 'Chuva de Meteoros',
+      fireflies: 'Vaga-lumes Neon',
+      radar: 'Sonar Radar',
+      matrix: 'Chuva Matrix',
+      grid: 'Grade Retro',
+      aurora: 'Aurora Suave',
+      minimal: 'Limpo',
+    };
+    return labels[activeBackgroundStyle] || activeBackgroundStyle;
+  }, [activeBackgroundStyle]);
+
   // Apply root tokens dynamically (including custom hex color tokens & surface/radius attributes)
   useEffect(() => {
     const root = document.documentElement;
@@ -2858,12 +2971,24 @@ export default function App() {
       const payload: Partial<CompanionStatePayload> & { code: string } = {
         code,
         webAppUrl: typeof window !== 'undefined' ? window.location.origin : '',
+        hasFirstPunchToday: overlaySnapshot.hasFirstPunchToday,
         lunchActive,
         lunchStartEpoch,
         lunchTargetEpoch,
         expectedLunchEndStr: expectedEndTimeStr || '--:--',
+        overlayMode: overlayReminderConfig.overlayMode,
         workedText: overlaySnapshot.workloadStatusText,
+        workedMinutes: overlaySnapshot.workedMinutes,
+        expectedMinutes: overlaySnapshot.expectedMinutes,
+        remainingWorkMinutes: overlaySnapshot.remainingWorkMinutes,
+        remainingWorkText: overlaySnapshot.remainingWorkFormatted,
+        predictedExitStr: overlaySnapshot.predictedExitTimeShort,
+        workloadPercent: overlaySnapshot.workloadPercent,
         workloadReached: overlaySnapshot.isWorkloadReached,
+        workloadTargetEpoch: overlaySnapshot.workloadTargetEpoch,
+        shiftActiveNow: overlaySnapshot.shiftActiveNow,
+        hourlyBankReminderEnabled: overlayReminderConfig.hourlyBankReminderEnabled,
+        nextHourlyBankEpoch: overlayEval.nextHourlyReminderEpoch,
         bankText: `${overlaySnapshot.liveBankFormatted} (${overlaySnapshot.todayDeltaFormatted})`,
         nextPunchLabel: miniWidgetPayload.nextPunchLabel,
         todayPunchesSummary:
@@ -2871,6 +2996,13 @@ export default function App() {
         lastPunchType: latestTodayPunch?.type || '',
         lastPunchShortTime: latestTodayPunch?.shortTime || '',
         autoOpenWebOnLunchEnd: true,
+        suppressWebNotifications: overlayReminderConfig.suppressWebWhenCompanionActive,
+        theme: {
+          ...resolvedThemeSnapshot,
+          backgroundStyle: activeBackgroundStyle,
+          radiusStyle: activeRadiusStyle,
+          backdropSpeed: activeBackdropSpeed,
+        },
       };
 
       setCompanionStatus((prev) => ({ ...prev, syncing: true, error: undefined }));
@@ -2887,20 +3019,25 @@ export default function App() {
         const data = contentType.includes('application/json')
           ? ((await res.json().catch(() => ({}))) as {
               ok?: boolean;
+              companionConnected?: boolean;
               state?: CompanionStatePayload;
               error?: string;
             })
           : {};
         if (res.ok && data.ok && data.state) {
-          setCompanionStatus({
+          setCompanionStatus((prev) => ({
             syncing: false,
-            eventSeq: data.state.eventSeq,
-            lastSyncEpoch: data.state.updatedAtEpoch,
-            lastAckEpoch: data.state.lastCompanionAckEpoch,
-            lastDeviceLabel: data.state.lastCompanionDeviceLabel,
-          });
+            connected:
+              typeof data.companionConnected === 'boolean'
+                ? data.companionConnected
+                : prev.connected,
+            eventSeq: data.state!.eventSeq,
+            lastSyncEpoch: data.state!.updatedAtEpoch,
+            lastAckEpoch: data.state!.lastCompanionAckEpoch,
+            lastDeviceLabel: data.state!.lastCompanionDeviceLabel,
+          }));
           if (showFeedback) {
-            showTimedToast(`📱 Estado enviado ao App Companion (${code})!`);
+            showTimedToast(`📱 Estado e tema enviados ao App Companion (${code})!`);
           }
         } else {
           setCompanionStatus((prev) => ({
@@ -2924,11 +3061,28 @@ export default function App() {
       lunchStartEpoch,
       lunchTargetEpoch,
       expectedEndTimeStr,
+      overlayReminderConfig.overlayMode,
+      overlayReminderConfig.hourlyBankReminderEnabled,
+      overlayReminderConfig.suppressWebWhenCompanionActive,
+      overlaySnapshot.hasFirstPunchToday,
       overlaySnapshot.workloadStatusText,
+      overlaySnapshot.workedMinutes,
+      overlaySnapshot.expectedMinutes,
+      overlaySnapshot.remainingWorkMinutes,
+      overlaySnapshot.remainingWorkFormatted,
+      overlaySnapshot.predictedExitTimeShort,
+      overlaySnapshot.workloadPercent,
       overlaySnapshot.isWorkloadReached,
+      overlaySnapshot.workloadTargetEpoch,
+      overlaySnapshot.shiftActiveNow,
       overlaySnapshot.liveBankFormatted,
       overlaySnapshot.todayDeltaFormatted,
+      overlayEval.nextHourlyReminderEpoch,
       miniWidgetPayload.nextPunchLabel,
+      resolvedThemeSnapshot,
+      activeBackgroundStyle,
+      activeRadiusStyle,
+      activeBackdropSpeed,
       autoPunchConfig.cloudServerUrl,
       showTimedToast,
     ]
@@ -2940,13 +3094,28 @@ export default function App() {
     todayPunches[0]?.id || '',
     todayPunches[0]?.shortTime || '',
     todayPunches[0]?.type || '',
+    overlaySnapshot.hasFirstPunchToday,
     lunchActive,
     lunchStartEpoch ?? 0,
     lunchTargetEpoch ?? 0,
     expectedEndTimeStr,
+    overlayReminderConfig.overlayMode,
+    overlayReminderConfig.hourlyBankReminderEnabled,
+    overlayReminderConfig.suppressWebWhenCompanionActive,
     overlaySnapshot.workedMinutes,
+    overlaySnapshot.remainingWorkMinutes,
+    overlaySnapshot.predictedExitTimeShort,
+    overlaySnapshot.workloadPercent,
     overlaySnapshot.isWorkloadReached,
+    overlaySnapshot.workloadTargetEpoch ?? 0,
+    overlaySnapshot.shiftActiveNow,
     overlaySnapshot.liveBankFormatted,
+    overlayEval.nextHourlyReminderEpoch ?? 0,
+    resolvedThemeSnapshot.accentHex,
+    resolvedThemeSnapshot.isDarkMode,
+    activeBackgroundStyle,
+    activeRadiusStyle,
+    activeBackdropSpeed,
   ].join('|');
 
   const lastCompanionSyncKeyRef = useRef<string>('');
@@ -2959,9 +3128,8 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [companionSyncKey, syncStateToCompanion]);
 
-  // Refresh Companion device ack badge while viewing Widget tab or during lunch
+  // Refresh Companion device ack badge & bidirectional overlayMode changes from Android
   useEffect(() => {
-    if (activeTab !== 'widget' && !lunchActive) return;
     const pollAck = async () => {
       try {
         const res = await fetch(
@@ -2973,24 +3141,48 @@ export default function App() {
         if (!res.ok) return;
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
+          companionConnected?: boolean;
           state?: CompanionStatePayload | null;
         };
         if (data.ok && data.state) {
+          const serverState = data.state;
           setCompanionStatus((prev) => ({
             ...prev,
-            eventSeq: data.state!.eventSeq,
-            lastSyncEpoch: data.state!.updatedAtEpoch,
-            lastAckEpoch: data.state!.lastCompanionAckEpoch,
-            lastDeviceLabel: data.state!.lastCompanionDeviceLabel,
+            connected: Boolean(data.companionConnected),
+            eventSeq: serverState.eventSeq,
+            lastSyncEpoch: serverState.updatedAtEpoch,
+            lastAckEpoch: serverState.lastCompanionAckEpoch,
+            lastDeviceLabel: serverState.lastCompanionDeviceLabel,
           }));
+          if (
+            Date.now() - lastLocalOverlayModeChangeRef.current > 4000 &&
+            (serverState.overlayMode === 'detailed' || serverState.overlayMode === 'simplified') &&
+            serverState.overlayMode !== currentOverlayModeRef.current
+          ) {
+            setOverlayReminderConfig((prev) => {
+              if (prev.overlayMode === serverState.overlayMode) return prev;
+              const next = { ...prev, overlayMode: serverState.overlayMode };
+              persistConfigPatch({ overlayReminderConfig: next });
+              return next;
+            });
+          }
         }
       } catch {
         // Ignore silent ack poll error
       }
     };
-    const interval = setInterval(pollAck, 15000);
+    void pollAck();
+    const pollMs = activeTab === 'widget' || lunchActive || showFloatingMiniWidget ? 8000 : 20000;
+    const interval = setInterval(pollAck, pollMs);
     return () => clearInterval(interval);
-  }, [activeTab, lunchActive, companionCode, autoPunchConfig.cloudServerUrl]);
+  }, [
+    activeTab,
+    lunchActive,
+    showFloatingMiniWidget,
+    companionCode,
+    autoPunchConfig.cloudServerUrl,
+    persistConfigPatch,
+  ]);
 
   const handleRegenerateCompanionCode = useCallback(() => {
     const fresh = generateCompanionCode();
@@ -3099,9 +3291,9 @@ export default function App() {
               </button>
 
               {showQuickThemeMenu && (
-                <div className="absolute right-0 mt-2 w-64 pf-surface-solid border pf-border pf-card-radius shadow-2xl p-3 z-50 space-y-2.5">
+                <div className="absolute right-0 mt-2 w-72 max-h-[75vh] overflow-y-auto pf-surface-solid border pf-border pf-card-radius shadow-2xl p-3 z-50 space-y-2.5">
                   <div className="flex items-center justify-between text-[11px] font-bold pf-text-muted">
-                    <span>Cor Rápida</span>
+                    <span>Cor Rápida (24 Cores)</span>
                     <button
                       type="button"
                       onClick={() => {
@@ -3117,7 +3309,7 @@ export default function App() {
                   <div className="space-y-2">
                     <div>
                       <div className="text-[9px] font-bold uppercase tracking-wider pf-text-muted mb-1">
-                        Vibrantes
+                        Vibrantes ({VIBRANT_QUICK_COLORS.length})
                       </div>
                       <div className="grid grid-cols-4 gap-1.5">
                         {VIBRANT_QUICK_COLORS.map((c) => (
@@ -3149,7 +3341,7 @@ export default function App() {
 
                     <div className="pt-2 border-t pf-border">
                       <div className="flex items-center justify-between text-[9px] font-bold uppercase tracking-wider pf-text-muted mb-1">
-                        <span>Escuras</span>
+                        <span>Escuras ({DARK_QUICK_COLORS.length})</span>
                         <span className="pf-text-accent normal-case font-semibold">Tema Claro</span>
                       </div>
                       <div className="grid grid-cols-4 gap-1.5">
@@ -3474,8 +3666,14 @@ export default function App() {
               overlaySnapshot={overlaySnapshot}
               overlayConfig={overlayReminderConfig}
               hourlyRemainingSeconds={overlayEval.hourlyRemainingSeconds}
+              activeThemeHex={resolvedThemeSnapshot.accentHex}
+              activeThemeName={resolvedThemeSnapshot.themeName}
+              activeBackgroundLabel={activeBackgroundLabel}
               companionCode={companionCode}
-              companionStatus={companionStatus}
+              companionStatus={{
+                ...companionStatus,
+                notificationsDelegated: companionHandlingNotifications,
+              }}
               onRegenerateCompanionCode={handleRegenerateCompanionCode}
               onSyncCompanionNow={() => syncStateToCompanion(undefined, true)}
               onUpdateOverlayConfig={handleUpdateOverlayConfig}
@@ -3509,77 +3707,148 @@ export default function App() {
       {showFloatingMiniWidget && (
         <div
           data-testid="floating-mini-widget"
-          className={`fixed z-40 w-80 max-w-[calc(100vw-2rem)] pf-surface-solid border pf-border-accent-solid pf-card-radius shadow-2xl p-3.5 space-y-2.5 ${
+          className={`fixed z-40 pf-surface-solid border pf-border-accent-solid pf-card-radius shadow-2xl transition-all ${
+            overlayReminderConfig.overlayMode === 'simplified'
+              ? 'w-64 p-3 space-y-2'
+              : 'w-80 max-w-[calc(100vw-2rem)] p-3.5 space-y-2.5'
+          } ${
             lunchActive
               ? 'top-28 right-4 sm:top-auto sm:bottom-4 sm:left-4 sm:right-auto'
               : 'bottom-4 right-4'
           }`}
         >
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-extrabold uppercase tracking-wider pf-text-accent">
-              Status Sobreposto · Hoje ({miniWidgetPayload.punchCount})
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-extrabold uppercase tracking-wider pf-text-accent truncate">
+              {lunchActive
+                ? 'Almoço Ativo'
+                : overlaySnapshot.hasFirstPunchToday
+                  ? `Sobreposto · Hoje (${miniWidgetPayload.punchCount})`
+                  : 'Standby · Aguardando'}
             </span>
-            <button
-              type="button"
-              onClick={() => setShowFloatingMiniWidget(false)}
-              className="pf-text-muted hover:opacity-80 cursor-pointer"
-              aria-label="Fechar mini-widget"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-          <div className="flex items-baseline justify-between">
-            <span className="font-mono text-2xl font-black tabular-nums pf-text-accent">
-              {privacyMode ? '••:••:••' : currentTime}
-            </span>
-            <span
-              className={`font-mono text-xs font-extrabold tabular-nums ${
-                overlaySnapshot.liveBankTotalMinutes >= 0
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : 'text-rose-500'
-              }`}
-            >
-              Banco: {overlaySnapshot.liveBankFormatted}
-            </span>
-          </div>
-          <div className="space-y-1.5 text-[11px] pf-surface-muted pf-control-radius border pf-border px-2.5 py-2 leading-snug">
-            <div className="flex items-center justify-between gap-2">
-              <span className="pf-text-muted">Carga:</span>
-              <span
-                className={`font-semibold text-right ${
-                  overlaySnapshot.isWorkloadReached ? 'text-emerald-600 dark:text-emerald-400' : ''
-                }`}
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="floating-widget-mode-toggle"
+                onClick={() =>
+                  handleUpdateOverlayConfig({
+                    overlayMode:
+                      overlayReminderConfig.overlayMode === 'simplified'
+                        ? 'detailed'
+                        : 'simplified',
+                  })
+                }
+                className="px-2 py-0.5 rounded-md pf-surface-muted border pf-border text-[10px] font-bold pf-text-accent cursor-pointer hover:opacity-90"
               >
-                {overlaySnapshot.workloadStatusText}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="pf-text-muted">Almoço:</span>
-              <span className="font-semibold text-right">{overlaySnapshot.lunchStatusText}</span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="pf-text-muted">Saldo / Lembrete 1h:</span>
-              <span className="font-mono text-[10px] text-right">
-                {overlaySnapshot.todayDeltaFormatted}
-                {overlayReminderConfig.hourlyBankReminderEnabled &&
-                overlayEval.hourlyRemainingSeconds > 0
-                  ? ` · Próx ${formatCountdown(overlayEval.hourlyRemainingSeconds)}`
-                  : ''}
-              </span>
+                {overlayReminderConfig.overlayMode === 'simplified' ? 'Detalhar' : 'Simples'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowFloatingMiniWidget(false)}
+                className="pf-text-muted hover:opacity-80 cursor-pointer"
+                aria-label="Fechar mini-widget"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           </div>
-          <div className="flex items-center justify-between gap-2 pt-0.5">
-            <span className="text-[10px] pf-text-muted truncate">
-              Próx: <strong>{miniWidgetPayload.nextPunchLabel}</strong>
-            </span>
-            <button
-              type="button"
-              onClick={() => handleInitiatePunch('real')}
-              className="px-3 py-1.5 pf-btn-accent pf-control-radius text-[11px] font-extrabold cursor-pointer shrink-0"
-            >
-              Bater Agora
-            </button>
-          </div>
+
+          {overlayReminderConfig.overlayMode === 'simplified' ? (
+            <>
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="font-mono text-2xl font-black tabular-nums pf-text-accent">
+                  {lunchActive
+                    ? formatCountdown(remainingSeconds)
+                    : privacyMode
+                      ? '••:••:••'
+                      : currentTime}
+                </span>
+                <span className="text-[11px] font-mono font-bold pf-text-secondary whitespace-nowrap">
+                  {overlaySnapshot.remainingWorkFormatted.replace(' (após retorno)', '')}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <span className="text-[10px] pf-text-muted truncate">
+                  Banco: <strong>{overlaySnapshot.liveBankFormatted}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleInitiatePunch('real')}
+                  className="px-2.5 py-1 pf-btn-accent pf-control-radius text-[11px] font-extrabold cursor-pointer shrink-0"
+                >
+                  Bater Agora
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-baseline justify-between">
+                <span className="font-mono text-2xl font-black tabular-nums pf-text-accent">
+                  {lunchActive
+                    ? formatCountdown(remainingSeconds)
+                    : privacyMode
+                      ? '••:••:••'
+                      : currentTime}
+                </span>
+                <span
+                  className={`font-mono text-xs font-extrabold tabular-nums ${
+                    overlaySnapshot.liveBankTotalMinutes >= 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-rose-500'
+                  }`}
+                >
+                  Banco: {overlaySnapshot.liveBankFormatted}
+                </span>
+              </div>
+              <div className="space-y-1.5 text-[11px] pf-surface-muted pf-control-radius border pf-border px-2.5 py-2 leading-snug">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="pf-text-muted">Restante:</span>
+                  <span
+                    className={`font-bold text-right font-mono ${
+                      overlaySnapshot.isWorkloadReached ? 'text-emerald-600 dark:text-emerald-400' : 'pf-text-accent'
+                    }`}
+                  >
+                    {overlaySnapshot.remainingWorkFormatted}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="pf-text-muted">Carga:</span>
+                  <span
+                    className={`font-semibold text-right ${
+                      overlaySnapshot.isWorkloadReached ? 'text-emerald-600 dark:text-emerald-400' : ''
+                    }`}
+                  >
+                    {overlaySnapshot.workloadStatusText}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="pf-text-muted">Almoço:</span>
+                  <span className="font-semibold text-right">{overlaySnapshot.lunchStatusText}</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="pf-text-muted">Saldo / Lembrete 1h:</span>
+                  <span className="font-mono text-[10px] text-right">
+                    {overlaySnapshot.todayDeltaFormatted}
+                    {overlayReminderConfig.hourlyBankReminderEnabled &&
+                    overlayEval.hourlyRemainingSeconds > 0
+                      ? ` · Próx ${formatCountdown(overlayEval.hourlyRemainingSeconds)}`
+                      : ''}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <span className="text-[10px] pf-text-muted truncate">
+                  Próx: <strong>{miniWidgetPayload.nextPunchLabel}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleInitiatePunch('real')}
+                  className="px-3 py-1.5 pf-btn-accent pf-control-radius text-[11px] font-extrabold cursor-pointer shrink-0"
+                >
+                  Bater Agora
+                </button>
+              </div>
+            </>
+          )}
         </div>
       )}
 

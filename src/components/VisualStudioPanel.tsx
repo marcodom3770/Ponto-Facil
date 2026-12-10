@@ -17,6 +17,11 @@ import {
   Hexagon,
   Orbit,
   Star,
+  CloudRain,
+  Zap,
+  Flame,
+  Radar,
+  Smartphone,
 } from 'lucide-react';
 import {
   BackdropSpeed,
@@ -168,6 +173,78 @@ const PRESET_THEMES: Array<{
     },
   },
   {
+    id: 'chuva-cores',
+    name: 'Chuva de Cores Neon',
+    desc: 'Gotas multicoloridas cintilantes com ciano elétrico',
+    swatch: '#22d3ee',
+    config: {
+      themeColor: 'cyan',
+      isDarkMode: true,
+      backgroundStyle: 'color_rain',
+      surfaceStyle: 'glass',
+      radiusStyle: 'balanced',
+      clockStyle: 'digital',
+      matrixEnabled: true,
+      matrixOpacity: 0.28,
+      backdropSpeed: 'normal',
+      backdropInteractive: true,
+    },
+  },
+  {
+    id: 'tempestade-raios',
+    name: 'Tempestade Elétrica',
+    desc: 'Raios ramificados que reagem ao toque com roxo vibrante',
+    swatch: '#a855f7',
+    config: {
+      themeColor: 'purple',
+      isDarkMode: true,
+      backgroundStyle: 'lightning',
+      surfaceStyle: 'glass',
+      radiusStyle: 'sharp',
+      clockStyle: 'segmented',
+      matrixEnabled: true,
+      matrixOpacity: 0.28,
+      backdropSpeed: 'normal',
+      backdropInteractive: true,
+    },
+  },
+  {
+    id: 'ondas-prismaticas',
+    name: 'Ondas Prismáticas',
+    desc: 'Ondas arco-íris dinâmicas e magenta luminoso',
+    swatch: '#e879f9',
+    config: {
+      themeColor: 'magenta',
+      isDarkMode: true,
+      backgroundStyle: 'prism_waves',
+      surfaceStyle: 'glass',
+      radiusStyle: 'soft',
+      clockStyle: 'progress',
+      matrixEnabled: true,
+      matrixOpacity: 0.26,
+      backdropSpeed: 'normal',
+      backdropInteractive: true,
+    },
+  },
+  {
+    id: 'vaga-lumes-lima',
+    name: 'Vaga-lumes Noturnos',
+    desc: 'Orbes lima neon flutuantes com radar de carga',
+    swatch: '#a3e635',
+    config: {
+      themeColor: 'lime',
+      isDarkMode: true,
+      backgroundStyle: 'fireflies',
+      surfaceStyle: 'outline',
+      radiusStyle: 'balanced',
+      clockStyle: 'progress',
+      matrixEnabled: true,
+      matrixOpacity: 0.28,
+      backdropSpeed: 'slow',
+      backdropInteractive: true,
+    },
+  },
+  {
     id: 'marinho-corp',
     name: 'Marinho Corporativo (Claro)',
     desc: 'Azul marinho profundo com vidro claro e meta da jornada',
@@ -196,6 +273,12 @@ const BACKGROUNDS: Array<{
   desc: string;
   icon: React.ReactNode;
 }> = [
+  { id: 'color_rain', name: 'Chuva de Cores', desc: 'Gotas multicoloridas com respingos', icon: <CloudRain className="w-4 h-4 pf-text-accent" /> },
+  { id: 'lightning', name: 'Raio & Tempestade', desc: 'Descargas elétricas no toque', icon: <Zap className="w-4 h-4 pf-text-accent" /> },
+  { id: 'prism_waves', name: 'Ondas Prismáticas', desc: 'Espectro colorido em movimento', icon: <Waves className="w-4 h-4 pf-text-accent" /> },
+  { id: 'fireflies', name: 'Vaga-lumes Neon', desc: 'Orbes brilhantes atraídos ao cursor', icon: <Flame className="w-4 h-4 pf-text-accent" /> },
+  { id: 'meteors', name: 'Chuva de Meteoros', desc: 'Rastros diagonais cromáticos', icon: <Sparkles className="w-4 h-4 pf-text-accent" /> },
+  { id: 'radar', name: 'Sonar / Radar', desc: 'Varredura tática de alta precisão', icon: <Radar className="w-4 h-4 pf-text-accent" /> },
   { id: 'constellation', name: 'Constelação', desc: 'Nós conectados ao cursor', icon: <Orbit className="w-4 h-4 pf-text-accent" /> },
   { id: 'waves', name: 'Ondas Fluídas', desc: 'Topografia ondulante viva', icon: <Waves className="w-4 h-4 pf-text-accent" /> },
   { id: 'hexgrid', name: 'Grade Hexagonal', desc: 'Células iluminam no toque', icon: <Hexagon className="w-4 h-4 pf-text-accent" /> },
@@ -232,8 +315,12 @@ export const VisualStudioPanel: React.FC<VisualStudioPanelProps> = ({
             Personalize Cada Detalhe da Interface
           </h2>
           <p className="text-xs sm:text-sm pf-text-muted mt-1">
-            Todas as alterações são aplicadas e salvas em tempo real no tema claro/escuro, fundos interativos, relógio e superfícies.
+            Todas as alterações são aplicadas e salvas em tempo real — e sincronizadas com o App Android Companion, Widgets e Sobreposições.
           </p>
+          <div className="inline-flex items-center gap-1.5 mt-2 px-2.5 py-1 pf-bg-accent-soft pf-border-accent border pf-control-radius text-[11px] font-bold pf-text-accent">
+            <Smartphone className="w-3.5 h-3.5" />
+            <span>Tema espelhado automaticamente no APK Companion</span>
+          </div>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -487,13 +574,13 @@ export const VisualStudioPanel: React.FC<VisualStudioPanelProps> = ({
         </div>
       </div>
 
-      {/* 3. Interactive Background Scenes (8 Modes + Speed + Pointer Reactivity) */}
+      {/* 3. Interactive Background Scenes (14 Modes + Speed + Pointer Reactivity) */}
       <div className="pf-surface border pf-card-radius p-5 sm:p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-bold">8 Telas de Fundo Interativas</h3>
+            <h3 className="text-sm font-bold">14 Telas de Fundo Interativas</h3>
             <p className="text-[11px] pf-text-muted">
-              Mova o mouse ou toque na tela para interagir com partículas, ondas e grades luminosas
+              Chuva de cores, raios elétricos, ondas prismáticas, vaga-lumes, meteoros, radar e mais — também sincronizados no Companion Android
             </p>
           </div>
 

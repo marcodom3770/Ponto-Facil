@@ -215,6 +215,48 @@ test('projectClosedAppBankMinutes and formatBankHourPushBody accurately project 
   assert.match(pushCopy.body, /06h 00m \/ 08h 30m/);
 });
 
+test('calculateLiveOverlaySnapshot stays in standby before first punch and recalculates remaining workload after lunch return', () => {
+  const beforeFirst = calculateLiveOverlaySnapshot({
+    punches: [],
+    todayPunches: [],
+    schedule: SCHEDULE,
+    baseline: BASELINE,
+    nowDate: new Date(2026, 11, 2, 7, 45, 0),
+  });
+  assert.equal(beforeFirst.hasFirstPunchToday, false);
+  assert.equal(beforeFirst.remainingWorkFormatted, 'Aguardando 1ª marcação');
+
+  const standbyEval = evaluateOverlayReminderTriggers({
+    snapshot: beforeFirst,
+    config: DEFAULT_OVERLAY_REMINDER_CONFIG,
+    nowMs: new Date(2026, 11, 2, 7, 45, 0).getTime(),
+    todayRaw: '2026-12-02',
+  });
+  assert.equal(standbyEval.shouldInitializeHourlyAnchor, false);
+  assert.equal(standbyEval.shouldFireHourlyBankAlert, false);
+  assert.equal(standbyEval.shouldFireWorkloadAlert, false);
+
+  // Returned from lunch early (12:15 instead of 12:25) after 08:00-11:25 (205m worked, 305m remaining)
+  const afterLunchReturn = [
+    makePunch('1', '2026-12-02', '08:00', 'entrada'),
+    makePunch('2', '2026-12-02', '11:25', 'almoco_ida'),
+    makePunch('3', '2026-12-02', '12:15', 'almoco_volta'),
+  ];
+  const at1225 = calculateLiveOverlaySnapshot({
+    punches: afterLunchReturn,
+    todayPunches: afterLunchReturn,
+    schedule: SCHEDULE,
+    baseline: BASELINE,
+    nowDate: new Date(2026, 11, 2, 12, 25, 0),
+    lunchActive: false,
+  });
+  // Worked = 205 + 10 = 215m; remaining = 510 - 215 = 295m (04h 55m); exit = 12:25 + 4h55m = 17:20
+  assert.equal(at1225.hasFirstPunchToday, true);
+  assert.equal(at1225.remainingWorkMinutes, 295);
+  assert.equal(at1225.remainingWorkFormatted, 'Falta 04h 55m');
+  assert.equal(at1225.predictedExitTimeShort, '17:20');
+});
+
 test('buildAndroidNativeWrapperZip includes OverlayStatusService and StatusAlarmReceiver for system overlay', () => {
   const zipBuf = buildAndroidNativeWrapperZip('https://pontofacil.example.com');
   assert.ok(zipBuf.length > 5000);

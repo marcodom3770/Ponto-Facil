@@ -41,6 +41,7 @@ import {
   generateCompanionCode,
   mergeCompanionState,
   normalizeCompanionCode,
+  sanitizeOverlayMode,
   sanitizeWebAppUrl,
 } from './src/utils/companion-bridge';
 import type { ScheduledPunchMode, ScheduledPunchRecurrence, ServerAutoPunchExecution } from './src/utils/auto-scheduler';
@@ -871,22 +872,6 @@ async function startServer() {
     return res.json({ ok: true, scheduledInSeconds: delaySeconds });
   });
 
-  app.get('/api/android-wrapper/download', (req, res) => {
-    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-    const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
-    const defaultOrigin = `${proto}://${host}`;
-    const rawParam = typeof req.query.appUrl === 'string' ? req.query.appUrl.trim() : '';
-    const appUrl = sanitizeWebAppUrl(rawParam, defaultOrigin);
-    const pairCode = normalizeCompanionCode(req.query.pairCode) || 'PF-000000';
-
-    const zipBuffer = buildAndroidNativeWrapperZip(appUrl, pairCode);
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', 'attachment; filename="PontoFacilAndroid.zip"');
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Length', String(zipBuffer.length));
-    return res.send(zipBuffer);
-  });
-
   // ── ANDROID COMPANION BIDIRECTIONAL BRIDGE (SSE + HTTP POLLING) ─────────
   const companionStoragePath = process.env.PONTOFACIL_COMPANION_FILE?.trim()
     ? path.resolve(process.env.PONTOFACIL_COMPANION_FILE.trim())
@@ -932,6 +917,23 @@ async function startServer() {
       }
     }
   };
+
+  app.get('/api/android-wrapper/download', (req, res) => {
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+    const defaultOrigin = `${proto}://${host}`;
+    const rawParam = typeof req.query.appUrl === 'string' ? req.query.appUrl.trim() : '';
+    const appUrl = sanitizeWebAppUrl(rawParam, defaultOrigin);
+    const pairCode = normalizeCompanionCode(req.query.pairCode) || 'PF-000000';
+    const currentTheme = companionStates.get(pairCode)?.theme;
+
+    const zipBuffer = buildAndroidNativeWrapperZip(appUrl, pairCode, currentTheme);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="PontoFacilAndroid.zip"');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Length', String(zipBuffer.length));
+    return res.send(zipBuffer);
+  });
 
   app.use('/api/companion', (req, res, next) => {
     const origin = req.headers.origin;
@@ -995,16 +997,36 @@ async function startServer() {
     return res.json({ ok: true, state: merged });
   });
 
+  app.post('/api/companion/preferences', (req, res) => {
+    const code = normalizeCompanionCode(req.body?.code);
+    if (!code) {
+      return res.status(400).json({ ok: false, error: 'Código de vínculo inválido.' });
+    }
+    const prev = companionStates.get(code);
+    const overlayMode = sanitizeOverlayMode(req.body?.overlayMode, prev?.overlayMode ?? 'detailed');
+    const updated = mergeCompanionState(prev, {
+      code,
+      overlayMode,
+      lastCompanionAckEpoch: Date.now(),
+    });
+    companionStates.set(code, updated);
+    persistCompanionStates();
+    broadcastCompanionState(updated);
+    return res.json({ ok: true, state: updated });
+  });
+
   app.get('/api/companion/state', (req, res) => {
     const code = normalizeCompanionCode(req.query.code);
     if (!code) {
       return res.status(400).json({ ok: false, error: 'Código de vínculo ausente ou inválido.' });
     }
     const state = companionStates.get(code);
+    const listeners = companionSseClients.get(code);
+    const companionConnected = Boolean(listeners && listeners.size > 0);
     if (!state) {
-      return res.json({ ok: true, state: null });
+      return res.json({ ok: true, state: null, companionConnected });
     }
-    return res.json({ ok: true, state });
+    return res.json({ ok: true, state, companionConnected });
   });
 
   app.get('/api/companion/stream', (req, res) => {

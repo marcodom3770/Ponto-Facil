@@ -374,22 +374,25 @@ test('buildExportBackupPayload and parseAndMergeBackupPayload merge across devic
 test('CURATED_THEME_PALETTES includes vibrant and dark executive colors for light theme', () => {
   const vibrant = CURATED_THEME_PALETTES.filter((p) => p.group === 'vibrant');
   const darkLight = CURATED_THEME_PALETTES.filter((p) => p.group === 'dark-light');
-  assert.equal(vibrant.length, 8);
-  assert.equal(darkLight.length, 8);
+  assert.equal(vibrant.length, 12);
+  assert.equal(darkLight.length, 12);
 
   const ids = new Set(CURATED_THEME_PALETTES.map((p) => p.id));
-  assert.equal(ids.size, 16);
+  assert.equal(ids.size, 24);
   assert.ok(ids.has('onyx'));
   assert.ok(ids.has('navy'));
   assert.ok(ids.has('wine'));
+  assert.ok(ids.has('cyan'));
+  assert.ok(ids.has('lime'));
+  assert.ok(ids.has('coral'));
+  assert.ok(ids.has('magenta'));
+  assert.ok(ids.has('cobalt'));
+  assert.ok(ids.has('ocean'));
+  assert.ok(ids.has('crimson'));
+  assert.ok(ids.has('plum'));
 
   for (const palette of CURATED_THEME_PALETTES) {
     assert.match(palette.hex, /^#[0-9a-f]{6}$/i);
     assert.match(palette.darkHex, /^#[0-9a-f]{6}$/i);
   }
 });
-
-
-
-
-

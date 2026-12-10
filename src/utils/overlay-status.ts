@@ -5,6 +5,7 @@ import {
   WorkScheduleConfig,
   calculateCombinedBankOfHours,
   calculateDailyBalance,
+  calculateJourneyPrediction,
   calculateRemainingSeconds,
   formatCountdown,
   formatLocalRawDate,
@@ -16,12 +17,16 @@ import {
 
 export const HOURLY_BANK_REMINDER_MS = 60 * 60 * 1000;
 
+export type OverlayDisplayMode = 'detailed' | 'simplified';
+
 export interface OverlayReminderConfig {
   autoOpenOverlay: boolean;
   workloadAlertEnabled: boolean;
   hourlyBankReminderEnabled: boolean;
   lastWorkloadAlertDateRaw: string;
   lastHourlyBankReminderEpoch: number;
+  overlayMode: OverlayDisplayMode;
+  suppressWebWhenCompanionActive: boolean;
 }
 
 export const DEFAULT_OVERLAY_REMINDER_CONFIG: OverlayReminderConfig = {
@@ -30,9 +35,12 @@ export const DEFAULT_OVERLAY_REMINDER_CONFIG: OverlayReminderConfig = {
   hourlyBankReminderEnabled: true,
   lastWorkloadAlertDateRaw: '',
   lastHourlyBankReminderEpoch: 0,
+  overlayMode: 'detailed',
+  suppressWebWhenCompanionActive: true,
 };
 
 export interface LiveOverlaySnapshot {
+  hasFirstPunchToday: boolean;
   lunchStatus: 'active' | 'due' | 'idle';
   lunchRemainingSeconds: number;
   lunchTargetTimeShort: string;
@@ -40,6 +48,8 @@ export interface LiveOverlaySnapshot {
   workedMinutes: number;
   expectedMinutes: number;
   remainingWorkMinutes: number;
+  remainingWorkFormatted: string;
+  predictedExitTimeShort: string;
   workloadPercent: number;
   isWorkloadReached: boolean;
   workloadTargetEpoch: number | null;
@@ -167,7 +177,9 @@ export function calculateLiveOverlaySnapshot(params: {
   }
 
   // 2. Daily workload status
+  const hasFirstPunchToday = sortedToday.length > 0;
   const todayBalance = calculateDailyBalance(sortedToday, schedule, nowDate, nowDate);
+  const prediction = calculateJourneyPrediction(sortedToday, schedule, nowDate, nowDate);
   const workedMinutes = todayBalance.workedMinutes;
   const expectedMinutes = todayBalance.expectedMinutes;
   const remainingWorkMinutes = Math.max(0, expectedMinutes - workedMinutes);
@@ -192,8 +204,30 @@ export function calculateLiveOverlaySnapshot(params: {
       : formatShortTime(new Date(workloadTargetEpoch));
   }
 
+  const predictedExitTimeShort = privacyMode
+    ? '••:••'
+    : prediction.predictedExitTimeStr || workloadTargetTimeShort;
+
+  let remainingWorkFormatted: string;
+  if (!hasFirstPunchToday) {
+    remainingWorkFormatted = 'Aguardando 1ª marcação';
+  } else if (expectedMinutes === 0) {
+    remainingWorkFormatted = workedMinutes > 0 ? 'Dia extra' : 'Dia de folga';
+  } else if (isWorkloadReached) {
+    remainingWorkFormatted = '✓ Meta concluída';
+  } else if (lunchActive || sortedToday.length === 2) {
+    remainingWorkFormatted = `Falta ${formatMinutesToHours(remainingWorkMinutes, false)} (após retorno)`;
+  } else {
+    remainingWorkFormatted = `Falta ${formatMinutesToHours(remainingWorkMinutes, false)}`;
+  }
+
   let workloadStatusText: string;
-  if (expectedMinutes === 0) {
+  if (!hasFirstPunchToday) {
+    workloadStatusText =
+      expectedMinutes > 0
+        ? `Aguardando 1ª marcação (Meta ${formatMinutesToHours(expectedMinutes, false)})`
+        : 'Aguardando marcação';
+  } else if (expectedMinutes === 0) {
     workloadStatusText =
       workedMinutes > 0
         ? `Folga · ${formatMinutesToHours(workedMinutes, false)} extras`
@@ -204,16 +238,16 @@ export function calculateLiveOverlaySnapshot(params: {
       extraMins > 0
         ? `✓ Carga atingida (+${formatMinutesToHours(extraMins, false)})`
         : '✓ Carga de hoje 100% atingida';
-  } else if (workloadTargetTimeShort !== '--:--') {
+  } else if (predictedExitTimeShort !== '--:--') {
     workloadStatusText = `${formatMinutesToHours(workedMinutes, false)} / ${formatMinutesToHours(
       expectedMinutes,
       false
-    )} (${workloadPercent}% · Fim ${workloadTargetTimeShort})`;
+    )} (${workloadPercent}% · ${remainingWorkFormatted} · Saída ${predictedExitTimeShort})`;
   } else {
     workloadStatusText = `${formatMinutesToHours(workedMinutes, false)} / ${formatMinutesToHours(
       expectedMinutes,
       false
-    )} (${workloadPercent}%)`;
+    )} (${workloadPercent}% · ${remainingWorkFormatted})`;
   }
 
   // 3. Live Banco de Horas total
@@ -231,17 +265,20 @@ export function calculateLiveOverlaySnapshot(params: {
     ? '••h ••m'
     : formatMinutesToHours(todayDeltaMinutes, true);
 
-  const summaryNotificationTitle = isWorkloadReached
-    ? `✓ Carga OK (${workloadPercent}%) · Banco ${liveBankFormatted}`
-    : `⏱️ Carga ${workloadPercent}% · Banco ${liveBankFormatted}`;
+  const summaryNotificationTitle = !hasFirstPunchToday
+    ? `⏳ Aguardando 1ª marcação · Banco ${liveBankFormatted}`
+    : isWorkloadReached
+      ? `✓ Carga OK (${workloadPercent}%) · Banco ${liveBankFormatted}`
+      : `⏱️ ${remainingWorkFormatted}${predictedExitTimeShort !== '--:--' ? ` · Saída ${predictedExitTimeShort}` : ''}`;
 
   const summaryNotificationBody = [
     `Carga: ${workloadStatusText}`,
     `Almoço: ${lunchStatusText}`,
-    `Saldo hoje: ${todayDeltaFormatted}`,
+    `Banco: ${liveBankFormatted} (${todayDeltaFormatted})`,
   ].join(' • ');
 
   return {
+    hasFirstPunchToday,
     lunchStatus,
     lunchRemainingSeconds,
     lunchTargetTimeShort,
@@ -249,6 +286,8 @@ export function calculateLiveOverlaySnapshot(params: {
     workedMinutes,
     expectedMinutes,
     remainingWorkMinutes,
+    remainingWorkFormatted,
+    predictedExitTimeShort,
     workloadPercent,
     isWorkloadReached,
     workloadTargetEpoch,
@@ -279,6 +318,17 @@ export function evaluateOverlayReminderTriggers(params: {
   todayRaw: string;
 }): OverlayReminderEvaluation {
   const { snapshot, config, nowMs, todayRaw } = params;
+
+  // Stay silently on standby until the first punch of the day is recorded
+  if (!snapshot.hasFirstPunchToday) {
+    return {
+      shouldFireWorkloadAlert: false,
+      shouldFireHourlyBankAlert: false,
+      shouldInitializeHourlyAnchor: false,
+      nextHourlyReminderEpoch: null,
+      hourlyRemainingSeconds: 0,
+    };
+  }
 
   const shouldFireWorkloadAlert = Boolean(
     config.workloadAlertEnabled &&

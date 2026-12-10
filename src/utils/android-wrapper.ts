@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { normalizeCompanionCode, sanitizeWebAppUrl } from './companion-bridge';
+import {
+  CompanionThemePayload,
+  DEFAULT_COMPANION_THEME,
+  normalizeCompanionCode,
+  sanitizeWebAppUrl,
+} from './companion-bridge';
 
 export interface ZipEntryInput {
   name: string;
@@ -84,14 +89,21 @@ export function buildZipArchive(entries: ZipEntryInput[]): Buffer {
 
 /**
  * Generates a pure-native Android Companion App project (Kotlin, NO WebView):
- * - Real-time SSE + HTTP sync with the Web App backend (/api/companion/stream & /api/companion/state)
- * - Automatic Screen Overlay (SYSTEM_ALERT_WINDOW) during lunch with 1s live countdown
- * - Direct Web App redirect (<webAppUrl>/?action=bater_ponto) on lunch finish or overlay/widget tap
- * - Native Android Home Screen Widget (AppWidgetProvider) + High-priority notifications + Exact AlarmManager
+ * - Mirrors Web App visual themes (24+ palettes, light/dark, 14 animated backdrops, corner radius)
+ * - Quiet standby mode before the 1st punch of the day (no overlays / active alerts until 1st punch)
+ * - Real-time SSE + HTTP sync with the Web App backend (/api/companion/stream, /state, /preferences)
+ * - Automatic Screen Overlay (SYSTEM_ALERT_WINDOW) during lunch with Detalhado / Simplificado modes & auto-dismiss on return punch
+ * - Live remaining workload countdown in notifications (recalculated right after lunch return) + 1h Banco de Horas alarm
+ * - Dynamically themed Native Home Screen Widget (AppWidgetProvider)
  */
-export function buildAndroidNativeWrapperZip(appUrl: string, pairCode = 'PF-000000'): Buffer {
+export function buildAndroidNativeWrapperZip(
+  appUrl: string,
+  pairCode = 'PF-000000',
+  initialTheme: CompanionThemePayload = DEFAULT_COMPANION_THEME
+): Buffer {
   const safeUrl = sanitizeWebAppUrl(appUrl).replace(/"/g, '');
   const safePairCode = (normalizeCompanionCode(pairCode) || 'PF-000000').replace(/"/g, '');
+  const theme: CompanionThemePayload = { ...DEFAULT_COMPANION_THEME, ...initialTheme };
 
   const settingsGradle = `pluginManagement {
     repositories {
@@ -130,8 +142,8 @@ android {
         applicationId = "com.pontofacil.pernambucanas"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "4.0-companion"
+        versionCode = 5
+        versionName = "5.0-companion"
     }
 
     buildTypes {
@@ -168,6 +180,7 @@ dependencies {
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:allowBackup="true"
@@ -245,35 +258,108 @@ dependencies {
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.widget.Toast
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+data class CompanionThemeSnapshot(
+    val themeColor: String,
+    val themeName: String,
+    val accentHex: String,
+    val accentFgHex: String,
+    val bgHex: String,
+    val surfaceHex: String,
+    val surfaceMutedHex: String,
+    val textHex: String,
+    val textSecondaryHex: String,
+    val isDarkMode: Boolean,
+    val backgroundStyle: String,
+    val radiusStyle: String,
+    val backdropSpeed: String
+)
 
 data class CompanionSnapshot(
     val code: String,
     val webAppUrl: String,
+    val hasFirstPunchToday: Boolean,
     val lunchActive: Boolean,
     val lunchStartEpoch: Long,
     val lunchTargetEpoch: Long,
     val expectedLunchEndStr: String,
+    val overlayMode: String,
     val workedText: String,
+    val workedMinutes: Int,
+    val expectedMinutes: Int,
+    val remainingWorkMinutes: Int,
+    val remainingWorkText: String,
+    val predictedExitStr: String,
+    val workloadPercent: Int,
     val workloadReached: Boolean,
+    val workloadTargetEpoch: Long,
+    val shiftActiveNow: Boolean,
+    val hourlyBankReminderEnabled: Boolean,
+    val nextHourlyBankEpoch: Long,
     val bankText: String,
     val nextPunchLabel: String,
     val todayPunchesSummary: String,
     val lastPunchType: String,
     val lastPunchShortTime: String,
     val autoOpenWebOnLunchEnd: Boolean,
+    val suppressWebNotifications: Boolean,
+    val theme: CompanionThemeSnapshot,
     val eventSeq: Int,
     val lastSyncEpoch: Long
 )
 
 object CompanionPrefs {
-    private const val PREF_NAME = "pontofacil_companion_prefs_v1"
+    private const val PREF_NAME = "pontofacil_companion_prefs_v2"
     const val DEFAULT_WEB_URL = "${safeUrl}"
     const val DEFAULT_PAIR_CODE = "${safePairCode}"
 
+    val DEFAULT_THEME = CompanionThemeSnapshot(
+        themeColor = "${theme.themeColor.replace(/"/g, '')}",
+        themeName = "${theme.themeName.replace(/"/g, '')}",
+        accentHex = "${theme.accentHex.replace(/"/g, '')}",
+        accentFgHex = "${theme.accentFgHex.replace(/"/g, '')}",
+        bgHex = "${theme.bgHex.replace(/"/g, '')}",
+        surfaceHex = "${theme.surfaceHex.replace(/"/g, '')}",
+        surfaceMutedHex = "${theme.surfaceMutedHex.replace(/"/g, '')}",
+        textHex = "${theme.textHex.replace(/"/g, '')}",
+        textSecondaryHex = "${theme.textSecondaryHex.replace(/"/g, '')}",
+        isDarkMode = ${theme.isDarkMode ? 'true' : 'false'},
+        backgroundStyle = "${theme.backgroundStyle.replace(/"/g, '')}",
+        radiusStyle = "${theme.radiusStyle.replace(/"/g, '')}",
+        backdropSpeed = "${theme.backdropSpeed.replace(/"/g, '')}"
+    )
+
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+
+    fun parseColorSafe(hex: String, fallbackHex: String): Int {
+        return try {
+            Color.parseColor(hex)
+        } catch (_: Exception) {
+            try {
+                Color.parseColor(fallbackHex)
+            } catch (_: Exception) {
+                Color.WHITE
+            }
+        }
+    }
+
+    fun withAlpha(color: Int, alphaFraction: Float): Int {
+        val a = (alphaFraction.coerceIn(0f, 1f) * 255).toInt()
+        return Color.argb(a, Color.red(color), Color.green(color), Color.blue(color))
+    }
+
+    fun formatDurationPt(totalMinutes: Int): String {
+        val m = totalMinutes.coerceAtLeast(0)
+        val h = m / 60
+        val min = m % 60
+        return String.format("%02dh %02dm", h, min)
+    }
 
     fun savePairing(ctx: Context, code: String, webUrl: String) {
         val cleanCode = code.trim().uppercase().ifEmpty { DEFAULT_PAIR_CODE }
@@ -284,6 +370,35 @@ object CompanionPrefs {
             .apply()
     }
 
+    fun setOverlayMode(ctx: Context, mode: String): CompanionSnapshot {
+        val normalized = if (mode == "simplified") "simplified" else "detailed"
+        prefs(ctx).edit().putString("overlayMode", normalized).apply()
+        return load(ctx)
+    }
+
+    fun pushOverlayModeToServerAsync(ctx: Context, mode: String) {
+        val snap = load(ctx)
+        Thread {
+            try {
+                val base = snap.webAppUrl.trim().trimEnd('/')
+                val conn = (URL("\${base}/api/companion/preferences").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 6_000
+                    readTimeout = 6_000
+                    setRequestProperty("Content-Type", "application/json")
+                }
+                val payload = JSONObject().apply {
+                    put("code", snap.code)
+                    put("overlayMode", if (mode == "simplified") "simplified" else "detailed")
+                }
+                conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+                conn.disconnect()
+            } catch (_: Exception) {}
+        }.start()
+    }
+
     fun getLastHandledLaunchTarget(ctx: Context): Long =
         prefs(ctx).getLong("lastAutoLaunchedLunchTarget", 0L)
 
@@ -291,26 +406,80 @@ object CompanionPrefs {
         prefs(ctx).edit().putLong("lastAutoLaunchedLunchTarget", targetEpoch).apply()
     }
 
+    fun getLastHandledPreLunchTarget(ctx: Context): Long =
+        prefs(ctx).getLong("lastPreLunchTarget", 0L)
+
+    fun setLastHandledPreLunchTarget(ctx: Context, targetEpoch: Long) {
+        prefs(ctx).edit().putLong("lastPreLunchTarget", targetEpoch).apply()
+    }
+
+    fun getLastHandledWorkloadTarget(ctx: Context): Long =
+        prefs(ctx).getLong("lastWorkloadTarget", 0L)
+
+    fun setLastHandledWorkloadTarget(ctx: Context, targetEpoch: Long) {
+        prefs(ctx).edit().putLong("lastWorkloadTarget", targetEpoch).apply()
+    }
+
+    fun getLastHandledHourlyTarget(ctx: Context): Long =
+        prefs(ctx).getLong("lastHourlyTarget", 0L)
+
+    fun setLastHandledHourlyTarget(ctx: Context, targetEpoch: Long) {
+        prefs(ctx).edit().putLong("lastHourlyTarget", targetEpoch).apply()
+    }
+
     fun updateFromJson(ctx: Context, json: JSONObject): CompanionSnapshot {
         val current = load(ctx)
+        val themeJson = json.optJSONObject("theme")
+        val t = if (themeJson != null) {
+            CompanionThemeSnapshot(
+                themeColor = themeJson.optString("themeColor", current.theme.themeColor).ifBlank { current.theme.themeColor },
+                themeName = themeJson.optString("themeName", current.theme.themeName).ifBlank { current.theme.themeName },
+                accentHex = themeJson.optString("accentHex", current.theme.accentHex).ifBlank { current.theme.accentHex },
+                accentFgHex = themeJson.optString("accentFgHex", current.theme.accentFgHex).ifBlank { current.theme.accentFgHex },
+                bgHex = themeJson.optString("bgHex", current.theme.bgHex).ifBlank { current.theme.bgHex },
+                surfaceHex = themeJson.optString("surfaceHex", current.theme.surfaceHex).ifBlank { current.theme.surfaceHex },
+                surfaceMutedHex = themeJson.optString("surfaceMutedHex", current.theme.surfaceMutedHex).ifBlank { current.theme.surfaceMutedHex },
+                textHex = themeJson.optString("textHex", current.theme.textHex).ifBlank { current.theme.textHex },
+                textSecondaryHex = themeJson.optString("textSecondaryHex", current.theme.textSecondaryHex).ifBlank { current.theme.textSecondaryHex },
+                isDarkMode = themeJson.optBoolean("isDarkMode", current.theme.isDarkMode),
+                backgroundStyle = themeJson.optString("backgroundStyle", current.theme.backgroundStyle).ifBlank { current.theme.backgroundStyle },
+                radiusStyle = themeJson.optString("radiusStyle", current.theme.radiusStyle).ifBlank { current.theme.radiusStyle },
+                backdropSpeed = themeJson.optString("backdropSpeed", current.theme.backdropSpeed).ifBlank { current.theme.backdropSpeed }
+            )
+        } else current.theme
+
         val snap = CompanionSnapshot(
             code = json.optString("code", current.code).ifBlank { current.code },
             webAppUrl = json.optString("webAppUrl", current.webAppUrl)
                 .trim()
                 .trimEnd('/')
                 .ifBlank { current.webAppUrl },
+            hasFirstPunchToday = json.optBoolean("hasFirstPunchToday", false),
             lunchActive = json.optBoolean("lunchActive", false),
             lunchStartEpoch = if (json.isNull("lunchStartEpoch")) 0L else json.optLong("lunchStartEpoch", 0L),
             lunchTargetEpoch = if (json.isNull("lunchTargetEpoch")) 0L else json.optLong("lunchTargetEpoch", 0L),
             expectedLunchEndStr = json.optString("expectedLunchEndStr", "--:--"),
+            overlayMode = if (json.optString("overlayMode", current.overlayMode) == "simplified") "simplified" else "detailed",
             workedText = json.optString("workedText", "00h 00m"),
+            workedMinutes = json.optInt("workedMinutes", 0),
+            expectedMinutes = json.optInt("expectedMinutes", 0),
+            remainingWorkMinutes = json.optInt("remainingWorkMinutes", 0),
+            remainingWorkText = json.optString("remainingWorkText", "Aguardando 1ª marcação"),
+            predictedExitStr = json.optString("predictedExitStr", "--:--"),
+            workloadPercent = json.optInt("workloadPercent", 0),
             workloadReached = json.optBoolean("workloadReached", false),
+            workloadTargetEpoch = if (json.isNull("workloadTargetEpoch")) 0L else json.optLong("workloadTargetEpoch", 0L),
+            shiftActiveNow = json.optBoolean("shiftActiveNow", false),
+            hourlyBankReminderEnabled = json.optBoolean("hourlyBankReminderEnabled", true),
+            nextHourlyBankEpoch = if (json.isNull("nextHourlyBankEpoch")) 0L else json.optLong("nextHourlyBankEpoch", 0L),
             bankText = json.optString("bankText", "00h 00m"),
             nextPunchLabel = json.optString("nextPunchLabel", "Entrada"),
             todayPunchesSummary = json.optString("todayPunchesSummary", "Sem batidas hoje"),
             lastPunchType = json.optString("lastPunchType", ""),
             lastPunchShortTime = json.optString("lastPunchShortTime", ""),
             autoOpenWebOnLunchEnd = json.optBoolean("autoOpenWebOnLunchEnd", true),
+            suppressWebNotifications = json.optBoolean("suppressWebNotifications", true),
+            theme = t,
             eventSeq = json.optInt("eventSeq", current.eventSeq),
             lastSyncEpoch = System.currentTimeMillis()
         )
@@ -318,18 +487,44 @@ object CompanionPrefs {
         prefs(ctx).edit()
             .putString("code", snap.code)
             .putString("webAppUrl", snap.webAppUrl)
+            .putBoolean("hasFirstPunchToday", snap.hasFirstPunchToday)
             .putBoolean("lunchActive", snap.lunchActive)
             .putLong("lunchStartEpoch", snap.lunchStartEpoch)
             .putLong("lunchTargetEpoch", snap.lunchTargetEpoch)
             .putString("expectedLunchEndStr", snap.expectedLunchEndStr)
+            .putString("overlayMode", snap.overlayMode)
             .putString("workedText", snap.workedText)
+            .putInt("workedMinutes", snap.workedMinutes)
+            .putInt("expectedMinutes", snap.expectedMinutes)
+            .putInt("remainingWorkMinutes", snap.remainingWorkMinutes)
+            .putString("remainingWorkText", snap.remainingWorkText)
+            .putString("predictedExitStr", snap.predictedExitStr)
+            .putInt("workloadPercent", snap.workloadPercent)
             .putBoolean("workloadReached", snap.workloadReached)
+            .putLong("workloadTargetEpoch", snap.workloadTargetEpoch)
+            .putBoolean("shiftActiveNow", snap.shiftActiveNow)
+            .putBoolean("hourlyBankReminderEnabled", snap.hourlyBankReminderEnabled)
+            .putLong("nextHourlyBankEpoch", snap.nextHourlyBankEpoch)
             .putString("bankText", snap.bankText)
             .putString("nextPunchLabel", snap.nextPunchLabel)
             .putString("todayPunchesSummary", snap.todayPunchesSummary)
             .putString("lastPunchType", snap.lastPunchType)
             .putString("lastPunchShortTime", snap.lastPunchShortTime)
             .putBoolean("autoOpenWebOnLunchEnd", snap.autoOpenWebOnLunchEnd)
+            .putBoolean("suppressWebNotifications", snap.suppressWebNotifications)
+            .putString("t_themeColor", t.themeColor)
+            .putString("t_themeName", t.themeName)
+            .putString("t_accentHex", t.accentHex)
+            .putString("t_accentFgHex", t.accentFgHex)
+            .putString("t_bgHex", t.bgHex)
+            .putString("t_surfaceHex", t.surfaceHex)
+            .putString("t_surfaceMutedHex", t.surfaceMutedHex)
+            .putString("t_textHex", t.textHex)
+            .putString("t_textSecondaryHex", t.textSecondaryHex)
+            .putBoolean("t_isDarkMode", t.isDarkMode)
+            .putString("t_backgroundStyle", t.backgroundStyle)
+            .putString("t_radiusStyle", t.radiusStyle)
+            .putString("t_backdropSpeed", t.backdropSpeed)
             .putInt("eventSeq", snap.eventSeq)
             .putLong("lastSyncEpoch", snap.lastSyncEpoch)
             .apply()
@@ -339,24 +534,63 @@ object CompanionPrefs {
 
     fun load(ctx: Context): CompanionSnapshot {
         val p = prefs(ctx)
+        val t = CompanionThemeSnapshot(
+            themeColor = p.getString("t_themeColor", DEFAULT_THEME.themeColor) ?: DEFAULT_THEME.themeColor,
+            themeName = p.getString("t_themeName", DEFAULT_THEME.themeName) ?: DEFAULT_THEME.themeName,
+            accentHex = p.getString("t_accentHex", DEFAULT_THEME.accentHex) ?: DEFAULT_THEME.accentHex,
+            accentFgHex = p.getString("t_accentFgHex", DEFAULT_THEME.accentFgHex) ?: DEFAULT_THEME.accentFgHex,
+            bgHex = p.getString("t_bgHex", DEFAULT_THEME.bgHex) ?: DEFAULT_THEME.bgHex,
+            surfaceHex = p.getString("t_surfaceHex", DEFAULT_THEME.surfaceHex) ?: DEFAULT_THEME.surfaceHex,
+            surfaceMutedHex = p.getString("t_surfaceMutedHex", DEFAULT_THEME.surfaceMutedHex) ?: DEFAULT_THEME.surfaceMutedHex,
+            textHex = p.getString("t_textHex", DEFAULT_THEME.textHex) ?: DEFAULT_THEME.textHex,
+            textSecondaryHex = p.getString("t_textSecondaryHex", DEFAULT_THEME.textSecondaryHex) ?: DEFAULT_THEME.textSecondaryHex,
+            isDarkMode = p.getBoolean("t_isDarkMode", DEFAULT_THEME.isDarkMode),
+            backgroundStyle = p.getString("t_backgroundStyle", DEFAULT_THEME.backgroundStyle) ?: DEFAULT_THEME.backgroundStyle,
+            radiusStyle = p.getString("t_radiusStyle", DEFAULT_THEME.radiusStyle) ?: DEFAULT_THEME.radiusStyle,
+            backdropSpeed = p.getString("t_backdropSpeed", DEFAULT_THEME.backdropSpeed) ?: DEFAULT_THEME.backdropSpeed
+        )
         return CompanionSnapshot(
             code = p.getString("code", DEFAULT_PAIR_CODE) ?: DEFAULT_PAIR_CODE,
             webAppUrl = p.getString("webAppUrl", DEFAULT_WEB_URL) ?: DEFAULT_WEB_URL,
+            hasFirstPunchToday = p.getBoolean("hasFirstPunchToday", false),
             lunchActive = p.getBoolean("lunchActive", false),
             lunchStartEpoch = p.getLong("lunchStartEpoch", 0L),
             lunchTargetEpoch = p.getLong("lunchTargetEpoch", 0L),
             expectedLunchEndStr = p.getString("expectedLunchEndStr", "--:--") ?: "--:--",
+            overlayMode = p.getString("overlayMode", "detailed") ?: "detailed",
             workedText = p.getString("workedText", "00h 00m") ?: "00h 00m",
+            workedMinutes = p.getInt("workedMinutes", 0),
+            expectedMinutes = p.getInt("expectedMinutes", 0),
+            remainingWorkMinutes = p.getInt("remainingWorkMinutes", 0),
+            remainingWorkText = p.getString("remainingWorkText", "Aguardando 1ª marcação") ?: "Aguardando 1ª marcação",
+            predictedExitStr = p.getString("predictedExitStr", "--:--") ?: "--:--",
+            workloadPercent = p.getInt("workloadPercent", 0),
             workloadReached = p.getBoolean("workloadReached", false),
+            workloadTargetEpoch = p.getLong("workloadTargetEpoch", 0L),
+            shiftActiveNow = p.getBoolean("shiftActiveNow", false),
+            hourlyBankReminderEnabled = p.getBoolean("hourlyBankReminderEnabled", true),
+            nextHourlyBankEpoch = p.getLong("nextHourlyBankEpoch", 0L),
             bankText = p.getString("bankText", "00h 00m") ?: "00h 00m",
             nextPunchLabel = p.getString("nextPunchLabel", "Entrada") ?: "Entrada",
             todayPunchesSummary = p.getString("todayPunchesSummary", "Sem batidas hoje") ?: "Sem batidas hoje",
             lastPunchType = p.getString("lastPunchType", "") ?: "",
             lastPunchShortTime = p.getString("lastPunchShortTime", "") ?: "",
             autoOpenWebOnLunchEnd = p.getBoolean("autoOpenWebOnLunchEnd", true),
+            suppressWebNotifications = p.getBoolean("suppressWebNotifications", true),
+            theme = t,
             eventSeq = p.getInt("eventSeq", 0),
             lastSyncEpoch = p.getLong("lastSyncEpoch", 0L)
         )
+    }
+
+    fun computeLiveRemainingMinutes(snap: CompanionSnapshot, nowMs: Long = System.currentTimeMillis()): Int {
+        if (!snap.hasFirstPunchToday) return snap.expectedMinutes
+        if (snap.workloadReached) return 0
+        if (!snap.shiftActiveNow || snap.lunchActive || snap.lastSyncEpoch <= 0L) {
+            return snap.remainingWorkMinutes.coerceAtLeast(0)
+        }
+        val elapsedMins = ((nowMs - snap.lastSyncEpoch).coerceAtLeast(0L) / 60_000L).toInt()
+        return (snap.remainingWorkMinutes - elapsedMins).coerceAtLeast(0)
     }
 
     fun buildWebPunchIntent(ctx: Context, fromSource: String): Intent {
@@ -393,19 +627,27 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -416,20 +658,249 @@ import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.random.Random
+
+class CompanionBackdropView(context: Context) : View(context) {
+    private var theme = CompanionPrefs.load(context).theme
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val handler = Handler(Looper.getMainLooper())
+    private var phase = 0f
+    private var animating = false
+
+    private data class Drop(var x: Float, var y: Float, var len: Float, var vy: Float, var hue: Float)
+    private data class Particle(var x: Float, var y: Float, var vx: Float, var vy: Float, var r: Float)
+    private data class Bolt(var pts: FloatArray, var alpha: Float)
+
+    private val drops = MutableList(48) {
+        Drop(Random.nextFloat(), Random.nextFloat(), 28f + Random.nextFloat() * 44f, 0.012f + Random.nextFloat() * 0.016f, (it * 27f) % 360f)
+    }
+    private val particles = MutableList(36) {
+        Particle(Random.nextFloat(), Random.nextFloat(), (Random.nextFloat() - 0.5f) * 0.005f, (Random.nextFloat() - 0.5f) * 0.005f, 3f + Random.nextFloat() * 4f)
+    }
+    private var activeBolt: Bolt? = null
+    private var boltCounter = 0
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!animating) return
+            val speed = when (theme.backdropSpeed) {
+                "slow" -> 0.55f
+                "fast" -> 1.65f
+                else -> 1.0f
+            }
+            phase += 0.045f * speed
+            if (theme.backgroundStyle == "lightning") {
+                boltCounter++
+                if (boltCounter % 22 == 0) {
+                    val sx = 0.15f + Random.nextFloat() * 0.7f
+                    val arr = FloatArray(16)
+                    var cx = sx
+                    var cy = 0f
+                    for (i in 0 until 8) {
+                        arr[i * 2] = cx
+                        arr[i * 2 + 1] = cy
+                        cx += (Random.nextFloat() - 0.5f) * 0.12f
+                        cy += 0.12f
+                    }
+                    activeBolt = Bolt(arr, 1f)
+                }
+                activeBolt?.let {
+                    it.alpha -= 0.08f * speed
+                    if (it.alpha <= 0f) activeBolt = null
+                }
+            }
+            invalidate()
+            handler.postDelayed(this, 40L)
+        }
+    }
+
+    fun updateTheme(next: CompanionThemeSnapshot) {
+        theme = next
+        invalidate()
+    }
+
+    fun startAnim() {
+        if (animating) return
+        animating = true
+        handler.post(tick)
+    }
+
+    fun stopAnim() {
+        animating = false
+        handler.removeCallbacks(tick)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val bg = CompanionPrefs.parseColorSafe(theme.bgHex, "#07090D")
+        canvas.drawColor(bg)
+        val accent = CompanionPrefs.parseColorSafe(theme.accentHex, "#FACC15")
+        val style = theme.backgroundStyle
+        if (style == "minimal") return
+
+        val speed = when (theme.backdropSpeed) {
+            "slow" -> 0.6f
+            "fast" -> 1.6f
+            else -> 1.0f
+        }
+
+        when (style) {
+            "color_rain" -> {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 3.5f
+                paint.strokeCap = Paint.Cap.ROUND
+                for (d in drops) {
+                    d.y += d.vy * speed
+                    d.hue = (d.hue + 1.2f) % 360f
+                    if (d.y > 1.15f) {
+                        d.y = -0.1f
+                        d.x = Random.nextFloat()
+                    }
+                    paint.color = Color.HSVToColor(150, floatArrayOf(d.hue, 0.88f, if (theme.isDarkMode) 0.95f else 0.72f))
+                    val px = d.x * w
+                    val py = d.y * h
+                    canvas.drawLine(px, py - d.len, px, py, paint)
+                }
+            }
+            "lightning" -> {
+                activeBolt?.let { b ->
+                    paint.color = CompanionPrefs.withAlpha(accent, (b.alpha * 0.14f).coerceIn(0f, 0.25f))
+                    paint.style = Paint.Style.FILL
+                    canvas.drawRect(0f, 0f, w, h, paint)
+
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 4.5f
+                    paint.color = if (theme.isDarkMode) CompanionPrefs.withAlpha(Color.WHITE, b.alpha) else CompanionPrefs.withAlpha(accent, b.alpha)
+                    val path = Path()
+                    for (i in 0 until 8) {
+                        val px = b.pts[i * 2] * w
+                        val py = b.pts[i * 2 + 1] * h
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                    canvas.drawPath(path, paint)
+                }
+            }
+            "prism_waves", "waves" -> {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 3f
+                val path = Path()
+                for (l in 0 until 7) {
+                    path.reset()
+                    val baseY = h * (0.18f + l * 0.11f)
+                    if (style == "prism_waves") {
+                        val hue = ((phase * 35f) + l * 42f) % 360f
+                        paint.color = Color.HSVToColor(125, floatArrayOf(hue, 0.85f, if (theme.isDarkMode) 0.92f else 0.7f))
+                    } else {
+                        paint.color = CompanionPrefs.withAlpha(accent, 0.22f + l * 0.05f)
+                    }
+                    var x = 0f
+                    while (x <= w) {
+                        val y = baseY + sin(x * 0.008f + phase + l * 0.6f) * 32f
+                        if (x == 0f) path.moveTo(x, y) else path.lineTo(x, y)
+                        x += 28f
+                    }
+                    canvas.drawPath(path, paint)
+                }
+            }
+            "radar" -> {
+                val cx = w / 2f
+                val cy = h / 2f
+                val maxR = minOf(w, h) * 0.44f
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 2f
+                for (ring in 1..4) {
+                    paint.color = CompanionPrefs.withAlpha(accent, 0.22f)
+                    canvas.drawCircle(cx, cy, (maxR / 4f) * ring, paint)
+                }
+                paint.color = CompanionPrefs.withAlpha(accent, 0.65f)
+                paint.strokeWidth = 3.5f
+                canvas.drawLine(cx, cy, cx + cos(phase) * maxR, cy + sin(phase) * maxR, paint)
+            }
+            "meteors" -> {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 3.2f
+                for (idx in 0 until 14) {
+                    val prog = ((phase * 0.18f + idx * 0.13f) % 1.3f)
+                    val mx = w * (1.1f - prog * 0.95f)
+                    val my = h * (-0.1f + prog * 0.95f)
+                    paint.color = CompanionPrefs.withAlpha(accent, 0.55f)
+                    canvas.drawLine(mx, my, mx + 64f, my - 52f, paint)
+                }
+            }
+            "grid" -> {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 1.5f
+                paint.color = CompanionPrefs.withAlpha(accent, 0.12f)
+                val step = 64f
+                var x = 0f
+                while (x < w) { canvas.drawLine(x, 0f, x, h, paint); x += step }
+                var y = 0f
+                while (y < h) { canvas.drawLine(0f, y, w, y, paint); y += step }
+            }
+            else -> {
+                paint.style = Paint.Style.FILL
+                for (i in particles.indices) {
+                    val p = particles[i]
+                    p.x = (p.x + p.vx * speed + 1f) % 1f
+                    p.y = (p.y + p.vy * speed + 1f) % 1f
+                    val alpha = if (style == "fireflies") {
+                        0.25f + ((sin(phase * 1.4f + i) + 1f) * 0.35f)
+                    } else 0.42f
+                    paint.color = CompanionPrefs.withAlpha(accent, alpha)
+                    canvas.drawCircle(p.x * w, p.y * h, p.r * 1.5f, paint)
+                }
+            }
+        }
+    }
+}
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var codeInput: EditText
-    private lateinit var urlInput: EditText
+    private lateinit var backdropView: CompanionBackdropView
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var statusCard: LinearLayout
+    private lateinit var pairCard: LinearLayout
+    private lateinit var permCard: LinearLayout
+
+    private lateinit var titleTv: TextView
+    private lateinit var subtitleTv: TextView
+    private lateinit var standbyBadgeTv: TextView
     private lateinit var linkBadgeTv: TextView
+    private lateinit var statusHeader: TextView
     private lateinit var workloadTv: TextView
+    private lateinit var remainingTv: TextView
     private lateinit var lunchTv: TextView
     private lateinit var bankTv: TextView
     private lateinit var punchesTv: TextView
+    private lateinit var themeSyncTv: TextView
     private lateinit var syncTimeTv: TextView
+
+    private lateinit var openWebBtn: Button
+    private lateinit var syncNowBtn: Button
+    private lateinit var overlayBtn: Button
+    private lateinit var detailedModeBtn: Button
+    private lateinit var simplifiedModeBtn: Button
+    private lateinit var savePairBtn: Button
     private lateinit var overlayPermBtn: Button
     private lateinit var notifPermBtn: Button
     private lateinit var alarmPermBtn: Button
+    private lateinit var batteryPermBtn: Button
+
+    private lateinit var pairHeader: TextView
+    private lateinit var permHeader: TextView
+    private lateinit var codeLbl: TextView
+    private lateinit var urlLbl: TextView
+    private lateinit var widgetHintTv: TextView
+    private lateinit var overlayModeLbl: TextView
+    private lateinit var codeInput: EditText
+    private lateinit var urlInput: EditText
 
     private val stateUpdatedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -457,6 +928,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        backdropView.startAnim()
         val filter = IntentFilter(CompanionSyncService.BROADCAST_STATE_UPDATED)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(stateUpdatedReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -468,6 +940,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        backdropView.stopAnim()
         try {
             unregisterReceiver(stateUpdatedReceiver)
         } catch (_: Exception) {}
@@ -512,105 +985,156 @@ class MainActivity : AppCompatActivity() {
         resources.displayMetrics
     ).toInt()
 
-    private fun cardBg(strokeColor: Int = Color.parseColor("#26FFFFFF")): GradientDrawable {
+    private fun radiusPx(style: String, control: Boolean = false): Float {
+        return when (style) {
+            "sharp" -> dp(if (control) 6 else 8).toFloat()
+            "soft" -> dp(if (control) 16 else 24).toFloat()
+            else -> dp(if (control) 12 else 16).toFloat()
+        }
+    }
+
+    private fun cardBg(theme: CompanionThemeSnapshot, accentStroke: Boolean = false): GradientDrawable {
+        val surf = CompanionPrefs.parseColorSafe(theme.surfaceHex, "#11141C")
+        val accent = CompanionPrefs.parseColorSafe(theme.accentHex, "#FACC15")
+        val strokeColor = if (accentStroke) CompanionPrefs.withAlpha(accent, 0.55f)
+        else CompanionPrefs.withAlpha(if (theme.isDarkMode) Color.WHITE else Color.BLACK, 0.14f)
         return GradientDrawable().apply {
-            setColor(Color.parseColor("#11141C"))
-            cornerRadius = dp(16).toFloat()
+            setColor(CompanionPrefs.withAlpha(surf, if (theme.isDarkMode) 0.90f else 0.94f))
+            cornerRadius = radiusPx(theme.radiusStyle)
             setStroke(dp(1), strokeColor)
         }
     }
 
-    private fun buttonStyle(btn: Button, bgHex: String, fgHex: String) {
+    private fun buttonStyle(btn: Button, bgColor: Int, fgColor: Int, radiusStyle: String, strokeColor: Int? = null) {
         btn.background = GradientDrawable().apply {
-            setColor(Color.parseColor(bgHex))
-            cornerRadius = dp(12).toFloat()
+            setColor(bgColor)
+            cornerRadius = radiusPx(radiusStyle, control = true)
+            if (strokeColor != null) setStroke(dp(1), strokeColor)
         }
-        btn.setTextColor(Color.parseColor(fgHex))
+        btn.setTextColor(fgColor)
         btn.isAllCaps = false
         btn.setTypeface(null, Typeface.BOLD)
         btn.textSize = 13f
-        btn.setPadding(dp(14), dp(10), dp(14), dp(10))
+        btn.setPadding(dp(12), dp(9), dp(12), dp(9))
     }
 
     private fun buildCompanionUi() {
         val snap = CompanionPrefs.load(this)
+        val frame = FrameLayout(this)
+        backdropView = CompanionBackdropView(this)
+        frame.addView(backdropView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
         val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#07090D"))
+            setBackgroundColor(Color.TRANSPARENT)
             isFillViewport = true
         }
 
-        val root = LinearLayout(this).apply {
+        rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(22), dp(16), dp(28))
         }
 
-        // Header
-        val titleTv = TextView(this).apply {
+        titleTv = TextView(this).apply {
             text = "PONTOFÁCIL · COMPANION ANDROID"
-            setTextColor(Color.parseColor("#FACC15"))
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
         }
-        val subtitleTv = TextView(this).apply {
-            text = "Notificações, Sobreposição de Tela & Widgets vinculados ao App Web"
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 17f
+        subtitleTv = TextView(this).apply {
+            text = "Extensão nativa do App Web (Tema, Notificações, Sobreposição & Widgets)"
+            textSize = 16.5f
             setTypeface(null, Typeface.BOLD)
-            setPadding(0, dp(4), 0, dp(10))
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        standbyBadgeTv = TextView(this).apply {
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
         }
         linkBadgeTv = TextView(this).apply {
-            text = "Sincronizando com o App Web..."
-            setTextColor(Color.parseColor("#34D399"))
             textSize = 12f
-            setPadding(0, 0, 0, dp(14))
+            setPadding(0, dp(6), 0, dp(12))
         }
-        root.addView(titleTv)
-        root.addView(subtitleTv)
-        root.addView(linkBadgeTv)
+        rootLayout.addView(titleTv)
+        rootLayout.addView(subtitleTv)
+        rootLayout.addView(standbyBadgeTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        rootLayout.addView(linkBadgeTv)
 
-        // Live Synced Status Card
-        val statusCard = LinearLayout(this).apply {
+        statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = cardBg(Color.parseColor("#55FACC15"))
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
-        val statusHeader = TextView(this).apply {
-            text = "ESTADO RECEBIDO DO APP WEB"
-            setTextColor(Color.parseColor("#FACC15"))
+        statusHeader = TextView(this).apply {
+            text = "ESTADO SINCRONIZADO COM O APP WEB"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setPadding(0, 0, 0, dp(8))
         }
         workloadTv = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 14f
+            textSize = 14.5f
             setTypeface(null, Typeface.BOLD)
         }
+        remainingTv = TextView(this).apply {
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(3), 0, 0)
+        }
         lunchTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 13f
+            textSize = 12.5f
             setPadding(0, dp(4), 0, 0)
         }
         bankTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#34D399"))
-            textSize = 14f
+            textSize = 13.5f
             setTypeface(null, Typeface.BOLD)
             setPadding(0, dp(4), 0, 0)
         }
         punchesTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#94A3B8"))
             textSize = 12f
-            setPadding(0, dp(6), 0, 0)
+            setPadding(0, dp(5), 0, 0)
+        }
+        themeSyncTv = TextView(this).apply {
+            textSize = 11f
+            setPadding(0, dp(4), 0, 0)
         }
         syncTimeTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#64748B"))
             textSize = 11f
-            setPadding(0, dp(4), 0, dp(12))
+            setPadding(0, dp(3), 0, dp(10))
         }
 
-        val openWebBtn = Button(this).apply {
-            text = "Abrir App Web para Bater Ponto Agora"
-            buttonStyle(this, "#FACC15", "#09090B")
+        overlayModeLbl = TextView(this).apply {
+            text = "Modo da Sobreposição na Tela:"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(6))
+        }
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(10))
+        }
+        detailedModeBtn = Button(this).apply {
+            text = "Detalhado"
+            setOnClickListener {
+                CompanionPrefs.setOverlayMode(this@MainActivity, "detailed")
+                CompanionPrefs.pushOverlayModeToServerAsync(this@MainActivity, "detailed")
+                refreshOverlayIfShowing()
+                refreshDashboard()
+            }
+        }
+        simplifiedModeBtn = Button(this).apply {
+            text = "Simplificado"
+            setOnClickListener {
+                CompanionPrefs.setOverlayMode(this@MainActivity, "simplified")
+                CompanionPrefs.pushOverlayModeToServerAsync(this@MainActivity, "simplified")
+                refreshOverlayIfShowing()
+                refreshDashboard()
+            }
+        }
+        modeRow.addView(detailedModeBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        })
+        modeRow.addView(simplifiedModeBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        openWebBtn = Button(this).apply {
+            text = "Abrir App Web para Bater Ponto"
             setOnClickListener {
                 CompanionPrefs.openWebAppToPunch(this@MainActivity, "companion_dashboard")
             }
@@ -620,17 +1144,15 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(10), 0, 0)
         }
-        val syncNowBtn = Button(this).apply {
-            text = "Sincronizar Agora"
-            buttonStyle(this, "#1E293B", "#F8FAFC")
+        syncNowBtn = Button(this).apply {
+            text = "Sincronizar"
             setOnClickListener {
                 startCompanionSyncService(forceSync = true)
-                Toast.makeText(this@MainActivity, "Buscando dados do App Web...", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "Buscando dados e tema do App Web...", Toast.LENGTH_SHORT).show()
             }
         }
-        val overlayBtn = Button(this).apply {
-            text = "Mostrar Sobreposição"
-            buttonStyle(this, "#1E293B", "#FACC15")
+        overlayBtn = Button(this).apply {
+            text = "Testar Sobreposição"
             setOnClickListener {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this@MainActivity)) {
                     openOverlaySettings()
@@ -653,65 +1175,51 @@ class MainActivity : AppCompatActivity() {
 
         statusCard.addView(statusHeader)
         statusCard.addView(workloadTv)
+        statusCard.addView(remainingTv)
         statusCard.addView(lunchTv)
         statusCard.addView(bankTv)
         statusCard.addView(punchesTv)
+        statusCard.addView(themeSyncTv)
         statusCard.addView(syncTimeTv)
+        statusCard.addView(overlayModeLbl)
+        statusCard.addView(modeRow)
         statusCard.addView(openWebBtn)
         statusCard.addView(actionRow)
-        root.addView(statusCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        rootLayout.addView(statusCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(14)
         })
 
-        // Pairing Configuration Card
-        val pairCard = LinearLayout(this).apply {
+        pairCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = cardBg()
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
-        val pairHeader = TextView(this).apply {
+        pairHeader = TextView(this).apply {
             text = "VÍNCULO COM O APP WEB"
-            setTextColor(Color.parseColor("#FACC15"))
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setPadding(0, 0, 0, dp(8))
         }
-        val codeLbl = TextView(this).apply {
-            text = "Código de Vínculo (aparece na aba Widget do App Web):"
-            setTextColor(Color.parseColor("#CBD5E1"))
+        codeLbl = TextView(this).apply {
+            text = "Código de Vínculo (aba Widget do App Web):"
             textSize = 12f
         }
         codeInput = EditText(this).apply {
             setText(snap.code)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#181D28"))
-                cornerRadius = dp(10).toFloat()
-            }
         }
-        val urlLbl = TextView(this).apply {
-            text = "URL do App Web (Railway / Produção):"
-            setTextColor(Color.parseColor("#CBD5E1"))
+        urlLbl = TextView(this).apply {
+            text = "URL do App Web:"
             textSize = 12f
             setPadding(0, dp(10), 0, 0)
         }
         urlInput = EditText(this).apply {
             setText(snap.webAppUrl)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
             inputType = InputType.TYPE_TEXT_VARIATION_URI
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#181D28"))
-                cornerRadius = dp(10).toFloat()
-            }
         }
-        val savePairBtn = Button(this).apply {
+        savePairBtn = Button(this).apply {
             text = "Salvar Vínculo & Reconectar"
-            buttonStyle(this, "#10B981", "#022C22")
             setOnClickListener {
                 CompanionPrefs.savePairing(
                     this@MainActivity,
@@ -735,19 +1243,16 @@ class MainActivity : AppCompatActivity() {
             bottomMargin = dp(10)
         })
         pairCard.addView(savePairBtn)
-        root.addView(pairCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        rootLayout.addView(pairCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(14)
         })
 
-        // Permissions Card
-        val permCard = LinearLayout(this).apply {
+        permCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = cardBg()
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
-        val permHeader = TextView(this).apply {
-            text = "PERMISSÕES NECESSÁRIAS NO ANDROID"
-            setTextColor(Color.parseColor("#FACC15"))
+        permHeader = TextView(this).apply {
+            text = "PERMISSÕES NO ANDROID (FUNÇÕES NATIVAS)"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setPadding(0, 0, 0, dp(8))
@@ -761,9 +1266,11 @@ class MainActivity : AppCompatActivity() {
         alarmPermBtn = Button(this).apply {
             setOnClickListener { openExactAlarmSettings() }
         }
-        val widgetHintTv = TextView(this).apply {
-            text = "Dica: Segure o dedo na tela inicial do celular > Widgets > PontoFácil para fixar seu widget ao vivo."
-            setTextColor(Color.parseColor("#94A3B8"))
+        batteryPermBtn = Button(this).apply {
+            setOnClickListener { openBatteryOptimizationSettings() }
+        }
+        widgetHintTv = TextView(this).apply {
+            text = "Dica: Segure o dedo na tela inicial > Widgets > PontoFácil para fixar o widget com o mesmo tema do App Web."
             textSize = 11.5f
             setPadding(0, dp(8), 0, 0)
         }
@@ -775,98 +1282,179 @@ class MainActivity : AppCompatActivity() {
         permCard.addView(notifPermBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(8)
         })
-        permCard.addView(alarmPermBtn)
+        permCard.addView(alarmPermBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(8)
+        })
+        permCard.addView(batteryPermBtn)
         permCard.addView(widgetHintTv)
-        root.addView(permCard)
+        rootLayout.addView(permCard)
 
-        scroll.addView(root)
-        setContentView(scroll)
+        scroll.addView(rootLayout)
+        frame.addView(scroll)
+        setContentView(frame)
+    }
+
+    private fun refreshOverlayIfShowing() {
+        if (OverlayStatusService.isShowing) {
+            val svc = Intent(this, OverlayStatusService::class.java).apply {
+                action = OverlayStatusService.ACTION_UPDATE
+            }
+            startService(svc)
+        }
     }
 
     private fun refreshDashboard() {
         val snap = CompanionPrefs.load(this)
+        val t = snap.theme
+        backdropView.updateTheme(t)
+
+        val accent = CompanionPrefs.parseColorSafe(t.accentHex, "#FACC15")
+        val accentFg = CompanionPrefs.parseColorSafe(t.accentFgHex, "#09090B")
+        val muted = CompanionPrefs.parseColorSafe(t.surfaceMutedHex, "#181D28")
+        val textMain = CompanionPrefs.parseColorSafe(t.textHex, "#F8FAFC")
+        val textSec = CompanionPrefs.parseColorSafe(t.textSecondaryHex, "#CBD5E1")
+
         if (codeInput.text.toString() != snap.code) codeInput.setText(snap.code)
         if (urlInput.text.toString() != snap.webAppUrl) urlInput.setText(snap.webAppUrl)
 
-        linkBadgeTv.text = "Código vinculado: \${snap.code} · Seq #\${snap.eventSeq}"
-        workloadTv.text = "Carga: \${snap.workedText}"
-        lunchTv.text = if (snap.lunchActive) {
-            "Almoço ATIVO · Retorno previsto: \${snap.expectedLunchEndStr}"
-        } else {
-            "Almoço: Inativo (\${snap.nextPunchLabel})"
+        titleTv.setTextColor(accent)
+        subtitleTv.setTextColor(textMain)
+        statusHeader.setTextColor(accent)
+        pairHeader.setTextColor(accent)
+        permHeader.setTextColor(accent)
+        codeLbl.setTextColor(textSec)
+        urlLbl.setTextColor(textSec)
+        overlayModeLbl.setTextColor(textSec)
+        widgetHintTv.setTextColor(textSec)
+        syncTimeTv.setTextColor(textSec)
+        punchesTv.setTextColor(textSec)
+        themeSyncTv.setTextColor(textSec)
+
+        statusCard.background = cardBg(t, accentStroke = true)
+        pairCard.background = cardBg(t)
+        permCard.background = cardBg(t)
+
+        val inputBg = GradientDrawable().apply {
+            setColor(muted)
+            cornerRadius = radiusPx(t.radiusStyle, control = true)
+            setStroke(dp(1), CompanionPrefs.withAlpha(accent, 0.28f))
         }
+        codeInput.background = inputBg
+        codeInput.setTextColor(textMain)
+        urlInput.background = inputBg
+        urlInput.setTextColor(textMain)
+
+        standbyBadgeTv.background = GradientDrawable().apply {
+            setColor(
+                if (snap.hasFirstPunchToday) Color.parseColor("#2210B981")
+                else CompanionPrefs.withAlpha(accent, 0.16f)
+            )
+            cornerRadius = radiusPx(t.radiusStyle, control = true)
+            setStroke(dp(1), if (snap.hasFirstPunchToday) Color.parseColor("#10B981") else accent)
+        }
+        standbyBadgeTv.setTextColor(if (snap.hasFirstPunchToday) Color.parseColor("#34D399") else accent)
+        standbyBadgeTv.text = if (snap.hasFirstPunchToday) {
+            "● MONITORAMENTO ATIVO · 1ª marcação confirmada"
+        } else {
+            "○ MODO ESPERA · Aguardando 1ª marcação do dia"
+        }
+
+        linkBadgeTv.setTextColor(textSec)
+        linkBadgeTv.text = "Vínculo: \${snap.code} · Seq #\${snap.eventSeq}"
+
+        if (!snap.hasFirstPunchToday) {
+            workloadTv.text = "Carga hoje: Aguardando 1ª batida"
+            remainingTv.text = "Sem notificações ou sobreposição até o 1º ponto do dia"
+            remainingTv.setTextColor(textSec)
+        } else {
+            val liveRem = CompanionPrefs.computeLiveRemainingMinutes(snap)
+            val remStr = if (liveRem <= 0) "Meta diária concluída!" else "Falta \${CompanionPrefs.formatDurationPt(liveRem)} (Saída ~\${snap.predictedExitStr})"
+            workloadTv.text = "Trabalhado: \${snap.workedText} (\${snap.workloadPercent}%)"
+            remainingTv.text = remStr
+            remainingTv.setTextColor(if (liveRem <= 0) Color.parseColor("#34D399") else accent)
+        }
+        workloadTv.setTextColor(textMain)
+
+        lunchTv.setTextColor(textSec)
+        lunchTv.text = if (snap.lunchActive) {
+            "Almoço ATIVO · Retorno previsto às \${snap.expectedLunchEndStr}"
+        } else {
+            "Almoço: Inativo · Próx: \${snap.nextPunchLabel}"
+        }
+        bankTv.setTextColor(Color.parseColor("#10B981"))
         bankTv.text = "Banco de Horas: \${snap.bankText}"
         punchesTv.text = "Hoje: \${snap.todayPunchesSummary}"
+        themeSyncTv.text = "Tema sincronizado: \${t.themeName} (\${t.backgroundStyle})"
         syncTimeTv.text = if (snap.lastSyncEpoch > 0L) {
             val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
             "Última sincronização: \${fmt.format(Date(snap.lastSyncEpoch))}"
         } else {
-            "Aguardando primeira batida ou sincronização do App Web"
+            "Aguardando primeira sincronização com o App Web"
         }
 
+        val isSimpl = snap.overlayMode == "simplified"
+        buttonStyle(detailedModeBtn, if (!isSimpl) accent else muted, if (!isSimpl) accentFg else textMain, t.radiusStyle, if (!isSimpl) null else CompanionPrefs.withAlpha(accent, 0.3f))
+        buttonStyle(simplifiedModeBtn, if (isSimpl) accent else muted, if (isSimpl) accentFg else textMain, t.radiusStyle, if (isSimpl) null else CompanionPrefs.withAlpha(accent, 0.3f))
+
+        buttonStyle(openWebBtn, accent, accentFg, t.radiusStyle)
+        buttonStyle(syncNowBtn, muted, textMain, t.radiusStyle, CompanionPrefs.withAlpha(accent, 0.3f))
+        buttonStyle(overlayBtn, muted, accent, t.radiusStyle, CompanionPrefs.withAlpha(accent, 0.4f))
+        buttonStyle(savePairBtn, Color.parseColor("#10B981"), Color.parseColor("#022C22"), t.radiusStyle)
+
         val hasOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
-        overlayPermBtn.text = if (hasOverlay) {
-            "✓ Exibir sobre outros apps: ATIVADO"
-        } else {
-            "Liberar: Exibir sobre outros apps"
-        }
-        buttonStyle(
-            overlayPermBtn,
-            if (hasOverlay) "#064E3B" else "#FACC15",
-            if (hasOverlay) "#6EE7B7" else "#09090B"
-        )
+        overlayPermBtn.text = if (hasOverlay) "✓ Exibir sobre outros apps: ATIVADO" else "Liberar: Exibir sobre outros apps"
+        buttonStyle(overlayPermBtn, if (hasOverlay) Color.parseColor("#064E3B") else accent, if (hasOverlay) Color.parseColor("#6EE7B7") else accentFg, t.radiusStyle)
 
         val hasNotif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         } else true
-        notifPermBtn.text = if (hasNotif) {
-            "✓ Notificações no Android: ATIVADAS"
-        } else {
-            "Liberar Notificações"
-        }
-        buttonStyle(
-            notifPermBtn,
-            if (hasNotif) "#064E3B" else "#1E293B",
-            if (hasNotif) "#6EE7B7" else "#F8FAFC"
-        )
+        notifPermBtn.text = if (hasNotif) "✓ Notificações no Android: ATIVADAS" else "Liberar Notificações"
+        buttonStyle(notifPermBtn, if (hasNotif) Color.parseColor("#064E3B") else muted, if (hasNotif) Color.parseColor("#6EE7B7") else textMain, t.radiusStyle)
 
         val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val hasExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
-        alarmPermBtn.text = if (hasExact) {
-            "✓ Alarmes Exatos de Almoço: ATIVADOS"
-        } else {
-            "Liberar Alarmes Exatos"
-        }
-        buttonStyle(
-            alarmPermBtn,
-            if (hasExact) "#064E3B" else "#1E293B",
-            if (hasExact) "#6EE7B7" else "#F8FAFC"
-        )
+        alarmPermBtn.text = if (hasExact) "✓ Alarmes Exatos: ATIVADOS" else "Liberar Alarmes Exatos"
+        buttonStyle(alarmPermBtn, if (hasExact) Color.parseColor("#064E3B") else muted, if (hasExact) Color.parseColor("#6EE7B7") else textMain, t.radiusStyle)
+
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val hasBattery = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || pm.isIgnoringBatteryOptimizations(packageName)
+        batteryPermBtn.text = if (hasBattery) "✓ Sem restrição de bateria em 2º plano" else "Manter ativo em 2º plano (Bateria)"
+        buttonStyle(batteryPermBtn, if (hasBattery) Color.parseColor("#064E3B") else muted, if (hasBattery) Color.parseColor("#6EE7B7") else textMain, t.radiusStyle)
     }
 
     private fun openOverlaySettings() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:$packageName")
-            )
-            startActivity(intent)
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         }
     }
 
     private fun openExactAlarmSettings() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val intent = Intent(
-                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-                Uri.parse("package:$packageName")
-            )
-            startActivity(intent)
+            startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
+        }
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+            } catch (_: Exception) {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
         }
     }
 
     private fun ensureNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
+            val standbyChannel = NotificationChannel(
+                "pontofacil_standby",
+                "Monitoramento em Espera",
+                NotificationManager.IMPORTANCE_MIN
+            ).apply {
+                description = "Aguarda silenciosamente a primeira marcação do dia no App Web."
+                setShowBadge(false)
+            }
             val lunchChannel = NotificationChannel(
                 "pontofacil_lunch_alarm",
                 "Alarme de Retorno do Almoço",
@@ -877,19 +1465,20 @@ class MainActivity : AppCompatActivity() {
             }
             val statusChannel = NotificationChannel(
                 "pontofacil_overlay_status",
-                "Vínculo em Tempo Real & Sobreposição",
+                "Jornada em Tempo Real",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Mantém o Companion conectado ao App Web e exibe alertas de batidas."
+                description = "Exibe em tempo real quanto tempo falta para encerrar a carga horária do dia."
             }
             val punchChannel = NotificationChannel(
                 "pontofacil_punch_events",
-                "Batidas Sincronizadas do App Web",
+                "Alertas e Batidas Sincronizadas",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Notifica imediatamente quando uma batida é confirmada no App Web."
+                description = "Confirmações de batida, pré-aviso do almoço, conclusão da carga e Banco de Horas."
                 enableVibration(true)
             }
+            nm.createNotificationChannel(standbyChannel)
             nm.createNotificationChannel(lunchChannel)
             nm.createNotificationChannel(statusChannel)
             nm.createNotificationChannel(punchChannel)
@@ -898,16 +1487,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestPostNotificationsIfNeeded(forceSettings: Boolean = false) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
+            val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
-                ActivityCompat.requestPermissions(
-                    this,
-                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                    100
-                )
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
             } else if (forceSettings) {
                 val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
                     putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
@@ -922,6 +1504,7 @@ class MainActivity : AppCompatActivity() {
   const companionSyncServiceKt = `package com.pontofacil.pernambucanas
 
 import android.app.AlarmManager
+import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
@@ -940,6 +1523,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class CompanionSyncService : Service() {
@@ -958,6 +1542,15 @@ class CompanionSyncService : Service() {
     private var sseLoopStarted = false
     private var lastNotifiedPunchStamp = ""
 
+    private val liveStatusTick = object : Runnable {
+        override fun run() {
+            if (running.get()) {
+                refreshForegroundNotification(CompanionPrefs.load(this@CompanionSyncService))
+                mainHandler.postDelayed(this, 60_000L)
+            }
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -967,33 +1560,76 @@ class CompanionSyncService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val snap = CompanionPrefs.load(this)
-        val openMain = PendingIntent.getActivity(
-            this,
-            3100,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val fgNotif = NotificationCompat.Builder(this, "pontofacil_overlay_status")
-            .setSmallIcon(android.R.drawable.ic_menu_recent_history)
-            .setContentTitle("PontoFácil Companion · \${snap.code}")
-            .setContentText("Conectado ao App Web (\${snap.workedText})")
-            .setOngoing(true)
-            .setContentIntent(openMain)
-            .build()
-
-        startForeground(FG_NOTIF_ID, fgNotif)
+        startForeground(FG_NOTIF_ID, buildForegroundNotification(snap))
 
         if (!sseLoopStarted) {
             sseLoopStarted = true
             startSseLoop()
             startFallbackPollLoop()
+            mainHandler.postDelayed(liveStatusTick, 60_000L)
         }
 
         if (intent?.action == ACTION_FORCE_SYNC) {
             executor.execute { fetchStateOnce() }
         }
         return START_STICKY
+    }
+
+    private fun buildForegroundNotification(snap: CompanionSnapshot): Notification {
+        val accent = CompanionPrefs.parseColorSafe(snap.theme.accentHex, "#FACC15")
+        if (!snap.hasFirstPunchToday) {
+            val openMain = PendingIntent.getActivity(
+                this,
+                3100,
+                Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            return NotificationCompat.Builder(this, "pontofacil_standby")
+                .setSmallIcon(android.R.drawable.ic_menu_recent_history)
+                .setColor(accent)
+                .setContentTitle("PontoFácil em espera · \${snap.code}")
+                .setContentText("Aguardando a 1ª marcação do dia no App Web")
+                .setOngoing(true)
+                .setSilent(true)
+                .setPriority(NotificationCompat.PRIORITY_MIN)
+                .setContentIntent(openMain)
+                .build()
+        }
+
+        val openWebPending = PendingIntent.getActivity(
+            this,
+            3100,
+            CompanionPrefs.buildWebPunchIntent(this, "ongoing_status"),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val liveRem = CompanionPrefs.computeLiveRemainingMinutes(snap)
+        val remText = CompanionPrefs.formatDurationPt(liveRem)
+        val title = if (snap.lunchActive) {
+            "🍽️ Almoço ativo · Retorno às \${snap.expectedLunchEndStr}"
+        } else if (liveRem <= 0) {
+            "✅ Carga horária concluída (\${snap.workedText})"
+        } else {
+            "⏱️ Falta \$remText p/ encerrar · Saída ~\${snap.predictedExitStr}"
+        }
+        val body = "Trabalhado: \${snap.workedText} · Banco: \${snap.bankText} · Hoje: \${snap.todayPunchesSummary}"
+
+        return NotificationCompat.Builder(this, "pontofacil_overlay_status")
+            .setSmallIcon(android.R.drawable.ic_menu_recent_history)
+            .setColor(accent)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openWebPending)
+            .build()
+    }
+
+    private fun refreshForegroundNotification(snap: CompanionSnapshot) {
+        try {
+            NotificationManagerCompat.from(this).notify(FG_NOTIF_ID, buildForegroundNotification(snap))
+        } catch (_: SecurityException) {}
     }
 
     private fun startSseLoop() {
@@ -1037,12 +1673,10 @@ class CompanionSyncService : Service() {
 
     private fun startFallbackPollLoop() {
         pollExecutor.scheduleWithFixedDelay(
-            {
-                if (running.get()) fetchStateOnce()
-            },
+            { if (running.get()) fetchStateOnce() },
             2,
             25,
-            java.util.concurrent.TimeUnit.SECONDS
+            TimeUnit.SECONDS
         )
     }
 
@@ -1073,11 +1707,31 @@ class CompanionSyncService : Service() {
         val snap = CompanionPrefs.updateFromJson(this, stateJson)
 
         mainHandler.post {
-            // Update widget and MainActivity UI
             PontoWidgetProvider.updateAllWidgets(this)
             sendBroadcast(Intent(BROADCAST_STATE_UPDATED).setPackage(packageName))
+            refreshForegroundNotification(snap)
 
-            // Notify immediately when Web App confirms a new punch
+            if (!snap.hasFirstPunchToday) {
+                cancelExactLunchAlarm()
+                cancelStatusAlarm(4010)
+                cancelStatusAlarm(4020)
+                try {
+                    NotificationManagerCompat.from(this).apply {
+                        cancel(3205)
+                        cancel(4002)
+                        cancel(2001)
+                        cancel(2002)
+                    }
+                } catch (_: Exception) {}
+
+                if (OverlayStatusService.isShowing && !OverlayStatusService.isManualPreview) {
+                    startService(Intent(this, OverlayStatusService::class.java).apply {
+                        action = OverlayStatusService.ACTION_DISMISS_LUNCH
+                    })
+                }
+                return@post
+            }
+
             val stamp = "\${snap.lastPunchType}@\${snap.lastPunchShortTime}"
             if (snap.lastPunchShortTime.isNotBlank() && stamp != lastNotifiedPunchStamp &&
                 (prev.lastPunchShortTime != snap.lastPunchShortTime || prev.lastPunchType != snap.lastPunchType)
@@ -1086,12 +1740,11 @@ class CompanionSyncService : Service() {
                 notifyWebPunchConfirmed(snap)
             }
 
-            // Whenever it is lunch time, launch/update Screen Overlay + exact AlarmManager
             if (snap.lunchActive && snap.lunchTargetEpoch > 0L) {
                 scheduleExactLunchAlarm(snap.lunchTargetEpoch, snap.expectedLunchEndStr)
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
                     val overlaySvc = Intent(this, OverlayStatusService::class.java).apply {
-                        action = OverlayStatusService.ACTION_UPDATE
+                        action = OverlayStatusService.ACTION_AUTO_LUNCH
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         startForegroundService(overlaySvc)
@@ -1103,14 +1756,39 @@ class CompanionSyncService : Service() {
                 cancelExactLunchAlarm()
                 if (OverlayStatusService.isShowing) {
                     val overlaySvc = Intent(this, OverlayStatusService::class.java).apply {
-                        action = OverlayStatusService.ACTION_UPDATE
+                        action = if (OverlayStatusService.isManualPreview) {
+                            OverlayStatusService.ACTION_UPDATE
+                        } else {
+                            OverlayStatusService.ACTION_DISMISS_LUNCH
+                        }
                     }
                     startService(overlaySvc)
                 }
             }
+
+            if (snap.shiftActiveNow && !snap.workloadReached && snap.workloadTargetEpoch > System.currentTimeMillis() + 5_000L) {
+                scheduleStatusAlarm(
+                    requestCode = 4010,
+                    targetEpochMs = snap.workloadTargetEpoch,
+                    alarmKind = "workload",
+                    summaryText = "Meta diária concluída (\${snap.workedText}). Saída prevista às \${snap.predictedExitStr} · Banco: \${snap.bankText}"
+                )
+            } else {
+                cancelStatusAlarm(4010)
+            }
+
+            if (snap.hourlyBankReminderEnabled && snap.nextHourlyBankEpoch > System.currentTimeMillis() + 5_000L) {
+                scheduleStatusAlarm(
+                    requestCode = 4020,
+                    targetEpochMs = snap.nextHourlyBankEpoch,
+                    alarmKind = "hourly_bank",
+                    summaryText = "Banco atual: \${snap.bankText} · Falta \${snap.remainingWorkText} (Saída ~\${snap.predictedExitStr})"
+                )
+            } else {
+                cancelStatusAlarm(4020)
+            }
         }
 
-        // Acknowledge receipt back to the Web App backend
         sendAck(snap.code, snap.webAppUrl, snap.eventSeq)
     }
 
@@ -1136,15 +1814,72 @@ class CompanionSyncService : Service() {
     }
 
     private fun scheduleExactLunchAlarm(targetEpochMs: Long, expectedEndStr: String) {
-        if (targetEpochMs <= System.currentTimeMillis() - 10_000L) return
+        val now = System.currentTimeMillis()
         val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val intent = Intent(this, LunchAlarmReceiver::class.java).apply {
-            putExtra("expectedEndStr", expectedEndStr)
+
+        val preEpoch = targetEpochMs - 60_000L
+        if (preEpoch > now + 2_000L) {
+            val preIntent = Intent(this, LunchAlarmReceiver::class.java).apply {
+                putExtra("expectedEndStr", expectedEndStr)
+                putExtra("targetEpochMs", targetEpochMs)
+                putExtra("isPreAlert", true)
+            }
+            val prePending = PendingIntent.getBroadcast(
+                this,
+                1002,
+                preIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, preEpoch, prePending)
+            } else {
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, preEpoch, prePending)
+            }
+        }
+
+        if (targetEpochMs > now - 10_000L) {
+            val intent = Intent(this, LunchAlarmReceiver::class.java).apply {
+                putExtra("expectedEndStr", expectedEndStr)
+                putExtra("targetEpochMs", targetEpochMs)
+                putExtra("isPreAlert", false)
+            }
+            val pending = PendingIntent.getBroadcast(
+                this,
+                1001,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, targetEpochMs, pending)
+            } else {
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, targetEpochMs, pending)
+            }
+        }
+    }
+
+    private fun cancelExactLunchAlarm() {
+        val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        for (reqCode in listOf(1001, 1002)) {
+            val pending = PendingIntent.getBroadcast(
+                this,
+                reqCode,
+                Intent(this, LunchAlarmReceiver::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            am.cancel(pending)
+        }
+    }
+
+    private fun scheduleStatusAlarm(requestCode: Int, targetEpochMs: Long, alarmKind: String, summaryText: String) {
+        val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val intent = Intent(this, StatusAlarmReceiver::class.java).apply {
+            putExtra("alarmKind", alarmKind)
+            putExtra("summaryText", summaryText)
             putExtra("targetEpochMs", targetEpochMs)
         }
         val pending = PendingIntent.getBroadcast(
             this,
-            1001,
+            requestCode,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -1155,18 +1890,19 @@ class CompanionSyncService : Service() {
         }
     }
 
-    private fun cancelExactLunchAlarm() {
+    private fun cancelStatusAlarm(requestCode: Int) {
         val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val pending = PendingIntent.getBroadcast(
             this,
-            1001,
-            Intent(this, LunchAlarmReceiver::class.java),
+            requestCode,
+            Intent(this, StatusAlarmReceiver::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         am.cancel(pending)
     }
 
     private fun notifyWebPunchConfirmed(snap: CompanionSnapshot) {
+        val accent = CompanionPrefs.parseColorSafe(snap.theme.accentHex, "#FACC15")
         val openWebPending = PendingIntent.getActivity(
             this,
             3205,
@@ -1180,14 +1916,20 @@ class CompanionSyncService : Service() {
             else -> "⏱️ Entrada registrada às \${snap.lastPunchShortTime}"
         }
         val body = if (snap.lunchActive) {
-            "Sobreposição ativada na tela! Retorno previsto às \${snap.expectedLunchEndStr}. Banco: \${snap.bankText}"
+            "Sobreposição ativa! Retorno às \${snap.expectedLunchEndStr}. Falta da carga: \${snap.remainingWorkText}"
+        } else if (snap.lastPunchType == "almoco_volta") {
+            "Carga recalculada: falta \${snap.remainingWorkText} (Saída ~\${snap.predictedExitStr}) · Banco: \${snap.bankText}"
+        } else if (snap.lastPunchType == "saida") {
+            "Jornada encerrada · Trabalhado: \${snap.workedText} · Banco: \${snap.bankText}"
         } else {
-            "\${snap.workedText} • Banco: \${snap.bankText}"
+            "Falta \${snap.remainingWorkText} (Saída ~\${snap.predictedExitStr}) · Banco: \${snap.bankText}"
         }
         val notif = NotificationCompat.Builder(this, "pontofacil_punch_events")
             .setSmallIcon(android.R.drawable.ic_menu_today)
+            .setColor(accent)
             .setContentTitle(title)
             .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(openWebPending)
@@ -1200,6 +1942,7 @@ class CompanionSyncService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         running.set(false)
+        mainHandler.removeCallbacks(liveStatusTick)
         executor.shutdownNow()
         pollExecutor.shutdownNow()
     }
@@ -1220,6 +1963,39 @@ import androidx.core.app.NotificationManagerCompat
 
 class LunchAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val snap = CompanionPrefs.load(context)
+        if (!snap.hasFirstPunchToday || !snap.lunchActive) return
+
+        val isPreAlert = intent.getBooleanExtra("isPreAlert", false)
+        val expectedEndStr = intent.getStringExtra("expectedEndStr") ?: snap.expectedLunchEndStr
+        val targetEpochMs = intent.getLongExtra("targetEpochMs", snap.lunchTargetEpoch)
+        val accent = CompanionPrefs.parseColorSafe(snap.theme.accentHex, "#FACC15")
+
+        if (isPreAlert) {
+            if (targetEpochMs > 0L && CompanionPrefs.getLastHandledPreLunchTarget(context) == targetEpochMs) return
+            if (targetEpochMs > 0L) CompanionPrefs.setLastHandledPreLunchTarget(context, targetEpochMs)
+
+            val prePending = PendingIntent.getActivity(
+                context,
+                2002,
+                CompanionPrefs.buildWebPunchIntent(context, "lunch_pre_alert"),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val preNotif = NotificationCompat.Builder(context, "pontofacil_punch_events")
+                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                .setColor(accent)
+                .setContentTitle("⏳ Falta 1 minuto para encerrar o almoço")
+                .setContentText("Prepare-se para bater a volta às $expectedEndStr no App Web.")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(prePending)
+                .build()
+            try {
+                NotificationManagerCompat.from(context).notify(2002, preNotif)
+            } catch (_: SecurityException) {}
+            return
+        }
+
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
@@ -1227,13 +2003,12 @@ class LunchAlarmReceiver : BroadcastReceiver() {
         )
         wakeLock.acquire(15_000L)
 
-        val expectedEndStr = intent.getStringExtra("expectedEndStr") ?: ""
-        val targetEpochMs = intent.getLongExtra("targetEpochMs", 0L)
         val openWebIntent = CompanionPrefs.buildWebPunchIntent(context, "lunch_alarm")
 
-        // With SYSTEM_ALERT_WINDOW granted, open the Web App directly over any active app to punch!
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)) {
-            if (targetEpochMs == 0L || CompanionPrefs.getLastHandledLaunchTarget(context) != targetEpochMs) {
+            if (snap.autoOpenWebOnLunchEnd &&
+                (targetEpochMs == 0L || CompanionPrefs.getLastHandledLaunchTarget(context) != targetEpochMs)
+            ) {
                 if (targetEpochMs > 0L) CompanionPrefs.setLastHandledLaunchTarget(context, targetEpochMs)
                 CompanionPrefs.openWebAppToPunch(context, "lunch_alarm")
             }
@@ -1248,6 +2023,7 @@ class LunchAlarmReceiver : BroadcastReceiver() {
 
         val notification = NotificationCompat.Builder(context, "pontofacil_lunch_alarm")
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setColor(accent)
             .setContentTitle("⏰ Fim do Almoço ($expectedEndStr)")
             .setContentText("Toque para abrir o App Web PontoFácil e bater seu ponto de retorno.")
             .setPriority(NotificationCompat.PRIORITY_MAX)
@@ -1293,17 +2069,24 @@ class OverlayStatusService : Service() {
     companion object {
         const val ACTION_UPDATE = "com.pontofacil.pernambucanas.OVERLAY_UPDATE"
         const val ACTION_SHOW_MANUAL = "com.pontofacil.pernambucanas.OVERLAY_SHOW_MANUAL"
+        const val ACTION_AUTO_LUNCH = "com.pontofacil.pernambucanas.OVERLAY_AUTO_LUNCH"
+        const val ACTION_DISMISS_LUNCH = "com.pontofacil.pernambucanas.OVERLAY_DISMISS_LUNCH"
         const val NOTIF_ID = 3001
+
         @Volatile
         var isShowing: Boolean = false
+        @Volatile
+        var isManualPreview: Boolean = false
     }
 
     private var windowManager: WindowManager? = null
     private var overlayView: LinearLayout? = null
     private var titleTv: TextView? = null
+    private var modeToggleTv: TextView? = null
     private var countdownTv: TextView? = null
     private var workloadTv: TextView? = null
     private var bankTv: TextView? = null
+    private var closeTv: TextView? = null
     private var punchWebBtn: Button? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private val tickerHandler = Handler(Looper.getMainLooper())
@@ -1321,6 +2104,23 @@ class OverlayStatusService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val snap = CompanionPrefs.load(this)
+        when (intent?.action) {
+            ACTION_SHOW_MANUAL -> isManualPreview = true
+            ACTION_AUTO_LUNCH -> isManualPreview = false
+            ACTION_DISMISS_LUNCH -> {
+                if (!snap.lunchActive && !isManualPreview) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+            }
+        }
+
+        if (!isManualPreview && (!snap.hasFirstPunchToday || !snap.lunchActive)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val accent = CompanionPrefs.parseColorSafe(snap.theme.accentHex, "#FACC15")
         val openWebPending = PendingIntent.getActivity(
             this,
             3001,
@@ -1330,11 +2130,13 @@ class OverlayStatusService : Service() {
 
         val fgNotif = NotificationCompat.Builder(this, "pontofacil_overlay_status")
             .setSmallIcon(android.R.drawable.ic_menu_recent_history)
+            .setColor(accent)
             .setContentTitle(
                 if (snap.lunchActive) "🍽️ Almoço até \${snap.expectedLunchEndStr}" else "PontoFácil · \${snap.bankText}"
             )
-            .setContentText("\${snap.workedText} · Toque para abrir o App Web")
+            .setContentText("\${snap.remainingWorkText} · Toque para abrir o App Web")
             .setOngoing(true)
+            .setSilent(true)
             .setContentIntent(openWebPending)
             .build()
 
@@ -1355,18 +2157,21 @@ class OverlayStatusService : Service() {
         resources.displayMetrics
     ).toInt()
 
+    private fun radiusPx(style: String, control: Boolean = false): Float {
+        return when (style) {
+            "sharp" -> dp(if (control) 6 else 8).toFloat()
+            "soft" -> dp(if (control) 14 else 22).toFloat()
+            else -> dp(if (control) 10 else 16).toFloat()
+        }
+    }
+
     private fun ensureOverlayCreated() {
         if (overlayView != null) return
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(13), dp(10), dp(13), dp(10))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EB0B0F19"))
-                cornerRadius = dp(16).toFloat()
-                setStroke(dp(2), Color.parseColor("#FACC15"))
-            }
+            setPadding(dp(12), dp(9), dp(12), dp(9))
         }
 
         val headerRow = LinearLayout(this).apply {
@@ -1375,54 +2180,60 @@ class OverlayStatusService : Service() {
         }
 
         titleTv = TextView(this).apply {
-            text = "PONTOFÁCIL · ALMOÇO AO VIVO"
-            setTextColor(Color.parseColor("#FACC15"))
             textSize = 10f
             setTypeface(null, Typeface.BOLD)
-            setPadding(0, 0, dp(12), 0)
+            setPadding(0, 0, dp(8), 0)
         }
 
-        val closeTv = TextView(this).apply {
+        modeToggleTv = TextView(this).apply {
+            textSize = 9.5f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setOnClickListener {
+                val cur = CompanionPrefs.load(this@OverlayStatusService)
+                val nextMode = if (cur.overlayMode == "simplified") "detailed" else "simplified"
+                CompanionPrefs.setOverlayMode(this@OverlayStatusService, nextMode)
+                CompanionPrefs.pushOverlayModeToServerAsync(this@OverlayStatusService, nextMode)
+                sendBroadcast(Intent(CompanionSyncService.BROADCAST_STATE_UPDATED).setPackage(packageName))
+                renderOverlaySnapshot()
+            }
+        }
+
+        closeTv = TextView(this).apply {
             text = "✕"
-            setTextColor(Color.parseColor("#94A3B8"))
             textSize = 13f
             setPadding(dp(8), 0, dp(2), 0)
             setOnClickListener {
+                isManualPreview = false
                 stopSelf()
             }
         }
 
         headerRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        headerRow.addView(modeToggleTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(4)
+        })
         headerRow.addView(closeTv)
         container.addView(headerRow)
 
         countdownTv = TextView(this).apply {
-            setTextColor(Color.WHITE)
             textSize = 20f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(0, dp(4), 0, dp(2))
+            setPadding(0, dp(3), 0, dp(2))
         }
         workloadTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 11f
         }
         bankTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#34D399"))
             textSize = 11.5f
             setTypeface(null, Typeface.BOLD)
-            setPadding(0, dp(2), 0, dp(8))
+            setPadding(0, dp(2), 0, dp(7))
         }
         punchWebBtn = Button(this).apply {
-            text = "Bater Ponto no App Web"
             textSize = 11f
             isAllCaps = false
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#09090B"))
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FACC15"))
-                cornerRadius = dp(10).toFloat()
-            }
+            setPadding(dp(10), dp(5), dp(10), dp(5))
             setOnClickListener {
                 CompanionPrefs.openWebAppToPunch(this@OverlayStatusService, "overlay_button")
             }
@@ -1496,25 +2307,76 @@ class OverlayStatusService : Service() {
 
     private fun renderOverlaySnapshot() {
         val snap = CompanionPrefs.load(this)
-        val now = System.currentTimeMillis()
         val container = overlayView ?: return
+        val t = snap.theme
+        val now = System.currentTimeMillis()
+
+        if (!isManualPreview && (!snap.hasFirstPunchToday || !snap.lunchActive)) {
+            stopSelf()
+            return
+        }
+
+        val accent = CompanionPrefs.parseColorSafe(t.accentHex, "#FACC15")
+        val accentFg = CompanionPrefs.parseColorSafe(t.accentFgHex, "#09090B")
+        val surface = CompanionPrefs.parseColorSafe(t.surfaceHex, "#11141C")
+        val textMain = CompanionPrefs.parseColorSafe(t.textHex, "#F8FAFC")
+        val textSec = CompanionPrefs.parseColorSafe(t.textSecondaryHex, "#CBD5E1")
+        val isSimplified = snap.overlayMode == "simplified"
+
+        val isLunchUrgent = snap.lunchActive && snap.lunchTargetEpoch > 0L && (snap.lunchTargetEpoch - now) <= 0L
+        val borderColor = if (isLunchUrgent) Color.parseColor("#EF4444") else accent
+
+        container.background = GradientDrawable().apply {
+            setColor(CompanionPrefs.withAlpha(surface, 0.94f))
+            cornerRadius = radiusPx(t.radiusStyle)
+            setStroke(dp(2), borderColor)
+        }
+
+        modeToggleTv?.apply {
+            text = if (isSimplified) "Detalhar" else "Simples"
+            setTextColor(accent)
+            background = GradientDrawable().apply {
+                setColor(CompanionPrefs.withAlpha(accent, 0.14f))
+                cornerRadius = dp(6).toFloat()
+                setStroke(dp(1), CompanionPrefs.withAlpha(accent, 0.45f))
+            }
+        }
+        closeTv?.setTextColor(textSec)
+
+        punchWebBtn?.background = GradientDrawable().apply {
+            setColor(if (isLunchUrgent) Color.parseColor("#EF4444") else accent)
+            cornerRadius = radiusPx(t.radiusStyle, control = true)
+        }
+        punchWebBtn?.setTextColor(if (isLunchUrgent) Color.WHITE else accentFg)
+
+        if (isSimplified) {
+            container.setPadding(dp(11), dp(7), dp(11), dp(7))
+            workloadTv?.visibility = View.GONE
+            bankTv?.visibility = View.GONE
+            countdownTv?.textSize = 18f
+        } else {
+            container.setPadding(dp(13), dp(10), dp(13), dp(10))
+            workloadTv?.visibility = View.VISIBLE
+            bankTv?.visibility = View.VISIBLE
+            countdownTv?.textSize = 20f
+        }
 
         if (snap.lunchActive && snap.lunchTargetEpoch > 0L) {
             val diffSec = ((snap.lunchTargetEpoch - now) / 1000L)
             if (diffSec > 0L) {
                 val mins = diffSec / 60L
                 val secs = diffSec % 60L
-                titleTv?.text = "🍽️ ALMOÇO · RETORNO ÀS \${snap.expectedLunchEndStr}"
+                titleTv?.text = if (isSimplified) "🍽️ ALMOÇO (\${snap.expectedLunchEndStr})" else "🍽️ ALMOÇO · VOLTA \${snap.expectedLunchEndStr}"
+                titleTv?.setTextColor(accent)
                 countdownTv?.text = String.format("%02d:%02d", mins, secs)
-                countdownTv?.setTextColor(Color.parseColor("#FACC15"))
-                punchWebBtn?.text = "Abrir App Web (\${snap.nextPunchLabel})"
-                (container.background as? GradientDrawable)?.setStroke(dp(2), Color.parseColor("#FACC15"))
+                countdownTv?.setTextColor(accent)
+                punchWebBtn?.text = if (isSimplified) "Voltar" else "Abrir App Web (\${snap.nextPunchLabel})"
             } else {
-                titleTv?.text = "⏰ HORÁRIO DO ALMOÇO CONCLUÍDO!"
-                countdownTv?.text = "00:00 · BATER PONTO"
+                titleTv?.text = if (isSimplified) "⏰ HORA DE VOLTAR" else "⏰ ALMOÇO CONCLUÍDO!"
+                titleTv?.setTextColor(Color.parseColor("#F87171"))
+                countdownTv?.text = "00:00 · BATER"
                 countdownTv?.setTextColor(Color.parseColor("#F87171"))
-                punchWebBtn?.text = "BATER PONTO NO WEB AGORA"
-                (container.background as? GradientDrawable)?.setStroke(dp(2), Color.parseColor("#EF4444"))
+                punchWebBtn?.text = if (isSimplified) "Bater Ponto" else "BATER PONTO NO WEB"
 
                 if (snap.autoOpenWebOnLunchEnd &&
                     CompanionPrefs.getLastHandledLaunchTarget(this) != snap.lunchTargetEpoch
@@ -1524,23 +2386,39 @@ class OverlayStatusService : Service() {
                 }
             }
         } else {
-            titleTv?.text = "PONTOFÁCIL · STATUS AO VIVO"
-            countdownTv?.text = snap.nextPunchLabel
-            countdownTv?.setTextColor(Color.WHITE)
-            punchWebBtn?.text = "Bater Ponto no App Web"
-            (container.background as? GradientDrawable)?.setStroke(dp(1), Color.parseColor("#38BDF8"))
+            val liveRem = CompanionPrefs.computeLiveRemainingMinutes(snap, now)
+            titleTv?.text = if (isSimplified) "PONTOFÁCIL" else "PONTOFÁCIL · AO VIVO"
+            titleTv?.setTextColor(accent)
+            countdownTv?.text = if (!snap.hasFirstPunchToday) {
+                "Em espera"
+            } else if (liveRem <= 0) {
+                "Meta OK!"
+            } else {
+                "Falta \${CompanionPrefs.formatDurationPt(liveRem)}"
+            }
+            countdownTv?.setTextColor(textMain)
+            punchWebBtn?.text = if (isSimplified) "Bater" else "Bater Ponto no Web"
         }
 
-        workloadTv?.text = "Carga: \${snap.workedText}"
-        workloadTv?.setTextColor(
-            if (snap.workloadReached) Color.parseColor("#4ADE80") else Color.parseColor("#CBD5E1")
-        )
-        bankTv?.text = "Banco: \${snap.bankText}"
+        if (!isSimplified) {
+            val liveRem = CompanionPrefs.computeLiveRemainingMinutes(snap, now)
+            workloadTv?.text = if (!snap.hasFirstPunchToday) {
+                "Aguardando 1ª marcação do dia"
+            } else {
+                "Trab: \${snap.workedText} · Falta \${CompanionPrefs.formatDurationPt(liveRem)} (~\${snap.predictedExitStr})"
+            }
+            workloadTv?.setTextColor(
+                if (snap.workloadReached) Color.parseColor("#10B981") else textSec
+            )
+            bankTv?.text = "Banco: \${snap.bankText}"
+            bankTv?.setTextColor(Color.parseColor("#10B981"))
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         isShowing = false
+        isManualPreview = false
         tickerHandler.removeCallbacks(tickRunnable)
         overlayView?.let { v ->
             try {
@@ -1563,7 +2441,20 @@ import androidx.core.app.NotificationManagerCompat
 
 class StatusAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val snap = CompanionPrefs.load(context)
+        if (!snap.hasFirstPunchToday) return
+
         val kind = intent.getStringExtra("alarmKind") ?: "hourly_bank"
+        val targetEpochMs = intent.getLongExtra("targetEpochMs", 0L)
+        if (kind == "workload") {
+            if (targetEpochMs > 0L && CompanionPrefs.getLastHandledWorkloadTarget(context) == targetEpochMs) return
+            if (targetEpochMs > 0L) CompanionPrefs.setLastHandledWorkloadTarget(context, targetEpochMs)
+        } else {
+            if (targetEpochMs > 0L && CompanionPrefs.getLastHandledHourlyTarget(context) == targetEpochMs) return
+            if (targetEpochMs > 0L) CompanionPrefs.setLastHandledHourlyTarget(context, targetEpochMs)
+        }
+
+        val accent = CompanionPrefs.parseColorSafe(snap.theme.accentHex, "#FACC15")
         val openPending = PendingIntent.getActivity(
             context,
             4001,
@@ -1574,15 +2465,17 @@ class StatusAlarmReceiver : BroadcastReceiver() {
         val title = if (kind == "workload") {
             "✅ Carga Horária do Dia Concluída!"
         } else {
-            "⏱️ Banco de Horas (Lembrete)"
+            "⏱️ Banco de Horas & Carga (1h)"
         }
         val body = intent.getStringExtra("summaryText")
-            ?: CompanionPrefs.load(context).bankText
+            ?: "Banco: \${snap.bankText} · Falta: \${snap.remainingWorkText}"
 
         val notif = NotificationCompat.Builder(context, "pontofacil_punch_events")
             .setSmallIcon(android.R.drawable.ic_menu_recent_history)
+            .setColor(accent)
             .setContentTitle(title)
             .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(openPending)
@@ -1627,6 +2520,10 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
 import android.os.Build
 import android.widget.RemoteViews
 
@@ -1668,24 +2565,99 @@ class PontoWidgetProvider : AppWidgetProvider() {
             }
         }
 
+        private fun createRoundedCardBitmap(
+            widthPx: Int,
+            heightPx: Int,
+            fillColor: Int,
+            strokeColor: Int?,
+            radiusPx: Float
+        ): Bitmap {
+            val bmp = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val rect = RectF(2f, 2f, widthPx - 2f, heightPx - 2f)
+            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = fillColor
+            }
+            canvas.drawRoundRect(rect, radiusPx, radiusPx, fillPaint)
+            if (strokeColor != null) {
+                val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 3f
+                    color = strokeColor
+                }
+                canvas.drawRoundRect(rect, radiusPx, radiusPx, strokePaint)
+            }
+            return bmp
+        }
+
         private fun updateSingleWidget(
             context: Context,
             appWidgetManager: AppWidgetManager,
             appWidgetId: Int
         ) {
             val snap = CompanionPrefs.load(context)
+            val t = snap.theme
             val views = RemoteViews(context.packageName, R.layout.ponto_widget)
 
-            views.setTextViewText(R.id.widget_bank_text, snap.bankText)
-            views.setTextViewText(R.id.widget_worked_text, "Carga: \${snap.workedText}")
-            views.setTextViewText(
-                R.id.widget_lunch_text,
-                if (snap.lunchActive) {
-                    "Almoço ativo · Volta às \${snap.expectedLunchEndStr}"
-                } else {
-                    "Próximo: \${snap.nextPunchLabel}"
-                }
+            val accent = CompanionPrefs.parseColorSafe(t.accentHex, "#FACC15")
+            val accentFg = CompanionPrefs.parseColorSafe(t.accentFgHex, "#09090B")
+            val surface = CompanionPrefs.parseColorSafe(t.surfaceHex, "#11141C")
+            val muted = CompanionPrefs.parseColorSafe(t.surfaceMutedHex, "#181D28")
+            val textMain = CompanionPrefs.parseColorSafe(t.textHex, "#F8FAFC")
+            val textSec = CompanionPrefs.parseColorSafe(t.textSecondaryHex, "#CBD5E1")
+
+            val cardRad = when (t.radiusStyle) {
+                "sharp" -> 14f
+                "soft" -> 42f
+                else -> 28f
+            }
+            val btnRad = when (t.radiusStyle) {
+                "sharp" -> 10f
+                "soft" -> 22f
+                else -> 16f
+            }
+
+            views.setImageViewBitmap(
+                R.id.widget_bg_img,
+                createRoundedCardBitmap(480, 260, CompanionPrefs.withAlpha(surface, 0.94f), CompanionPrefs.withAlpha(accent, 0.55f), cardRad)
             )
+            views.setImageViewBitmap(
+                R.id.widget_punch_bg_img,
+                createRoundedCardBitmap(320, 68, accent, null, btnRad)
+            )
+            views.setImageViewBitmap(
+                R.id.widget_refresh_bg_img,
+                createRoundedCardBitmap(140, 68, muted, CompanionPrefs.withAlpha(accent, 0.3f), btnRad)
+            )
+
+            views.setTextColor(R.id.widget_brand_title, accent)
+            views.setTextColor(R.id.widget_worked_text, textMain)
+            views.setTextColor(R.id.widget_lunch_text, textSec)
+            views.setTextColor(R.id.widget_punches_text, textSec)
+            views.setTextColor(R.id.widget_punch_text, accentFg)
+            views.setTextColor(R.id.widget_refresh_text, textMain)
+
+            views.setTextViewText(R.id.widget_bank_text, snap.bankText)
+            if (!snap.hasFirstPunchToday) {
+                views.setTextViewText(R.id.widget_worked_text, "Em espera · Aguardando 1ª marcação")
+                views.setTextViewText(R.id.widget_lunch_text, "Próximo: \${snap.nextPunchLabel}")
+            } else {
+                val liveRem = CompanionPrefs.computeLiveRemainingMinutes(snap)
+                views.setTextViewText(
+                    R.id.widget_worked_text,
+                    if (liveRem <= 0) "Meta OK (\${snap.workedText})"
+                    else "Falta \${CompanionPrefs.formatDurationPt(liveRem)} · Saída ~\${snap.predictedExitStr}"
+                )
+                views.setTextViewText(
+                    R.id.widget_lunch_text,
+                    if (snap.lunchActive) {
+                        "🍽️ Almoço ativo · Volta às \${snap.expectedLunchEndStr}"
+                    } else {
+                        "Trabalhado: \${snap.workedText} · Próx: \${snap.nextPunchLabel}"
+                    }
+                )
+            }
             views.setTextViewText(R.id.widget_punches_text, snap.todayPunchesSummary)
 
             val punchPending = PendingIntent.getActivity(
@@ -1713,28 +2685,6 @@ class PontoWidgetProvider : AppWidgetProvider() {
 }
 `;
 
-  const widgetBgXml = `<?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="#EE0B0F19" />
-    <stroke android:width="1.5dp" android:color="#55FACC15" />
-    <corners android:radius="18dp" />
-</shape>
-`;
-
-  const widgetBtnBgXml = `<?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="#FACC15" />
-    <corners android:radius="10dp" />
-</shape>
-`;
-
-  const widgetBtnSecondaryBgXml = `<?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="#1E293B" />
-    <corners android:radius="10dp" />
-</shape>
-`;
-
   const widgetInfoXml = `<?xml version="1.0" encoding="utf-8"?>
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:minWidth="250dp"
@@ -1748,101 +2698,135 @@ class PontoWidgetProvider : AppWidgetProvider() {
 `;
 
   const widgetLayoutXml = `<?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:padding="12dp"
-    android:background="@drawable/widget_bg">
+    android:layout_height="match_parent">
+
+    <ImageView
+        android:id="@+id/widget_bg_img"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="fitXY"
+        android:contentDescription="" />
 
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:gravity="center_vertical">
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:padding="12dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:id="@+id/widget_brand_title"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="PONTOFÁCIL · HOJE"
+                android:textColor="#FACC15"
+                android:textSize="10sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/widget_bank_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="+00h 00m"
+                android:textColor="#10B981"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
 
         <TextView
-            android:layout_width="0dp"
+            android:id="@+id/widget_worked_text"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="PONTOFÁCIL · HOJE"
-            android:textColor="#FACC15"
-            android:textSize="10sp"
+            android:layout_marginTop="4dp"
+            android:text="Em espera · Aguardando 1ª marcação"
+            android:textColor="#FFFFFF"
+            android:textSize="13sp"
             android:textStyle="bold" />
 
         <TextView
-            android:id="@+id/widget_bank_text"
-            android:layout_width="wrap_content"
+            android:id="@+id/widget_lunch_text"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="+00h 00m"
-            android:textColor="#34D399"
-            android:textSize="11sp"
-            android:textStyle="bold" />
+            android:layout_marginTop="2dp"
+            android:text="Próximo: Entrada"
+            android:textColor="#CBD5E1"
+            android:textSize="11sp" />
+
+        <TextView
+            android:id="@+id/widget_punches_text"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="3dp"
+            android:maxLines="1"
+            android:ellipsize="end"
+            android:text="Sem batidas hoje"
+            android:textColor="#94A3B8"
+            android:textSize="10sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal">
+
+            <FrameLayout
+                android:id="@+id/widget_punch_btn"
+                android:layout_width="0dp"
+                android:layout_height="34dp"
+                android:layout_weight="1"
+                android:layout_marginEnd="6dp">
+
+                <ImageView
+                    android:id="@+id/widget_punch_bg_img"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:scaleType="fitXY"
+                    android:contentDescription="" />
+
+                <TextView
+                    android:id="@+id/widget_punch_text"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center"
+                    android:text="Bater Ponto no Web"
+                    android:textColor="#09090B"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </FrameLayout>
+
+            <FrameLayout
+                android:id="@+id/widget_refresh_btn"
+                android:layout_width="86dp"
+                android:layout_height="34dp">
+
+                <ImageView
+                    android:id="@+id/widget_refresh_bg_img"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:scaleType="fitXY"
+                    android:contentDescription="" />
+
+                <TextView
+                    android:id="@+id/widget_refresh_text"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center"
+                    android:text="Atualizar"
+                    android:textColor="#F8FAFC"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+            </FrameLayout>
+        </LinearLayout>
     </LinearLayout>
-
-    <TextView
-        android:id="@+id/widget_worked_text"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:text="Carga: 00h 00m"
-        android:textColor="#FFFFFF"
-        android:textSize="13sp"
-        android:textStyle="bold" />
-
-    <TextView
-        android:id="@+id/widget_lunch_text"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
-        android:text="Próximo: Entrada"
-        android:textColor="#CBD5E1"
-        android:textSize="11sp" />
-
-    <TextView
-        android:id="@+id/widget_punches_text"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="3dp"
-        android:maxLines="1"
-        android:ellipsize="end"
-        android:text="Sem batidas hoje"
-        android:textColor="#94A3B8"
-        android:textSize="10sp" />
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:orientation="horizontal">
-
-        <Button
-            android:id="@+id/widget_punch_btn"
-            android:layout_width="0dp"
-            android:layout_height="34dp"
-            android:layout_weight="1"
-            android:layout_marginEnd="6dp"
-            android:background="@drawable/widget_btn_bg"
-            android:text="Bater Ponto no Web"
-            android:textAllCaps="false"
-            android:textColor="#09090B"
-            android:textSize="11sp"
-            android:textStyle="bold" />
-
-        <Button
-            android:id="@+id/widget_refresh_btn"
-            android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:paddingStart="10dp"
-            android:paddingEnd="10dp"
-            android:background="@drawable/widget_btn_secondary_bg"
-            android:text="Atualizar"
-            android:textAllCaps="false"
-            android:textColor="#F8FAFC"
-            android:textSize="10sp"
-            android:textStyle="bold" />
-    </LinearLayout>
-</LinearLayout>
+</FrameLayout>
 `;
 
   const gradleProperties = `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
@@ -1893,32 +2877,18 @@ jobs:
           path: "**/app/build/outputs/apk/debug/app-debug.apk"
 `;
 
-  const readmeTxt = `PontoFácil Pernambucanas — Companion Android (Notificações, Sobreposição e Widget)
-======================================================================================
+  const readmeTxt = `PontoFácil Pernambucanas — Companion Android (Extensão do App Web)
+==================================================================
 
 App Web vinculado: ${safeUrl}
 Código de Vínculo: ${safePairCode}
 
-COMO ESTE APP FUNCIONA (SEM WEBVIEW):
-- Este aplicativo é um Companion nativo dedicado exclusivamente a:
-  1. Notificações em tempo real quando você bate o ponto no App Web;
-  2. Sobreposição automática na tela (SYSTEM_ALERT_WINDOW) sempre que você entra no Almoço, com contagem regressiva 1s a 1s;
-  3. Redirecionamento automático para o App Web (${safeUrl}/?action=bater_ponto) assim que o almoço termina (00:00) ou ao tocar no card/widget;
-  4. Widget nativo na Tela Inicial do Android com Carga Horária, Almoço, Banco de Horas e botão "Bater Ponto no Web".
-
-POR QUE NÃO VEM COM UM .APK PRONTO DENTRO DO .ZIP?
-Este servidor roda apenas Node.js e não possui o compilador Android SDK/Gradle instalado para assinar um arquivo .apk binário.
-Por isso, incluímos um compilador automático grátis via GitHub Actions dentro do .zip:
-
-OPÇÃO 1 — GERAR O .APK GRÁTIS PELA NUVEM (SEM PC / SEM ANDROID STUDIO):
-1. Extraia este .zip no celular ou computador.
-2. Crie um repositório no github.com e envie TODOS os arquivos de dentro da pasta PontoFacilAndroid (inclusive a pasta .github).
-3. No GitHub, abra a aba "Actions" -> "Gerar APK PontoFacil Companion" -> "Run workflow".
-4. Em ~2 minutos baixe o artefato "PontoFacil-Companion-APK" com o arquivo app-debug.apk pronto para instalar!
-
-OPÇÃO 2 — GERAR PELO ANDROID STUDIO:
-1. Abra a pasta PontoFacilAndroid no Android Studio (File > Open).
-2. Clique em Build > Build Bundle(s) / APK(s) > Build APK(s) e instale o app-debug.apk no celular.
+COMO ESTE APP FUNCIONA (EXTENSÃO NATIVA DO APP WEB):
+1. Aguarda em modo espera silencioso até a sua 1ª marcação do dia no App Web;
+2. Espelha ao vivo as cores, tema claro/escuro e fundo animado configurados no App Web;
+3. Exibe notificação contínua com quanto tempo falta para encerrar a carga diária (recalculado após a volta do almoço);
+4. Abre automaticamente a sobreposição de tela durante o almoço (com alternância Detalhado / Simplificado) e fecha assim que você confirma a volta no App Web;
+5. Atualiza o Widget da Tela Inicial com o mesmo tema do App Web.
 `;
 
   const zipEntries: ZipEntryInput[] = [
@@ -1958,18 +2928,6 @@ OPÇÃO 2 — GERAR PELO ANDROID STUDIO:
     {
       name: 'PontoFacilAndroid/app/src/main/java/com/pontofacil/pernambucanas/PontoWidgetProvider.kt',
       content: widgetProviderKt,
-    },
-    {
-      name: 'PontoFacilAndroid/app/src/main/res/drawable/widget_bg.xml',
-      content: widgetBgXml,
-    },
-    {
-      name: 'PontoFacilAndroid/app/src/main/res/drawable/widget_btn_bg.xml',
-      content: widgetBtnBgXml,
-    },
-    {
-      name: 'PontoFacilAndroid/app/src/main/res/drawable/widget_btn_secondary_bg.xml',
-      content: widgetBtnSecondaryBgXml,
     },
     {
       name: 'PontoFacilAndroid/app/src/main/res/xml/ponto_widget_info.xml',
