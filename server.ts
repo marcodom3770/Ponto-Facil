@@ -37,10 +37,13 @@ import {
   NO_STORE_CACHE_CONTROL,
 } from './src/utils/cache-policy';
 import {
+  advanceCompanionStateOneMinute,
+  applyCloudPunchToCompanionState,
   CompanionStatePayload,
   generateCompanionCode,
   mergeCompanionState,
   normalizeCompanionCode,
+  rolloverCompanionStateForNewDay,
   sanitizeOverlayMode,
   sanitizeWebAppUrl,
 } from './src/utils/companion-bridge';
@@ -918,6 +921,47 @@ async function startServer() {
     }
   };
 
+  // 24h Companion 1-Minute Auto-Sync Ticker:
+  // - Standby before 1st punch of the day
+  // - Pushes every 60s during active workday (even when Web App is closed)
+  // - Stops automatically after last punch (`saida` / shift ended)
+  // - Resets into standby at local midnight and resumes after next day's 1st punch
+  const processCompanionAutoSyncTick = (nowMs = Date.now()) => {
+    if (companionStates.size === 0) return;
+    let dirty = false;
+
+    for (const [code, state] of companionStates.entries()) {
+      const localParts = formatLocalDateParts(
+        new Date(nowMs),
+        state.timeZone || 'America/Sao_Paulo',
+        state.timezoneOffsetMinutes ?? 180
+      );
+
+      if (state.dateRaw && localParts.localRawDate && state.dateRaw !== localParts.localRawDate) {
+        const rolled = rolloverCompanionStateForNewDay(state, localParts.localRawDate, nowMs);
+        companionStates.set(code, rolled);
+        dirty = true;
+        broadcastCompanionState(rolled);
+        continue;
+      }
+
+      const advanced = advanceCompanionStateOneMinute(state, nowMs);
+      if (advanced) {
+        companionStates.set(code, advanced);
+        dirty = true;
+        broadcastCompanionState(advanced);
+      }
+    }
+
+    if (dirty) {
+      persistCompanionStates();
+    }
+  };
+
+  setInterval(() => {
+    processCompanionAutoSyncTick(Date.now());
+  }, 10_000);
+
   app.get('/api/android-wrapper/download', (req, res) => {
     const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
     const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
@@ -990,11 +1034,22 @@ async function startServer() {
       return res.status(400).json({ ok: false, error: 'Código de vínculo inválido.' });
     }
     const prev = companionStates.get(code);
-    const merged = mergeCompanionState(prev, { ...(req.body || {}), code });
+    const rawBody = { ...(req.body || {}) } as Record<string, unknown>;
+    const portalUser = typeof rawBody.portalUser === 'string' ? rawBody.portalUser.trim() : '';
+    delete rawBody.portalUser;
+    const userKey = portalUser ? createUserKeyHash(portalUser) : prev?.userKey;
+
+    const merged = mergeCompanionState(prev, {
+      ...(rawBody as Partial<CompanionStatePayload>),
+      userKey,
+      code,
+    });
     companionStates.set(code, merged);
     persistCompanionStates();
     broadcastCompanionState(merged);
-    return res.json({ ok: true, state: merged });
+    const listeners = companionSseClients.get(code);
+    const companionConnected = Boolean(listeners && listeners.size > 0);
+    return res.json({ ok: true, state: merged, companionConnected });
   });
 
   app.post('/api/companion/preferences', (req, res) => {
@@ -1081,14 +1136,18 @@ async function startServer() {
       return res.status(400).json({ ok: false, error: 'Código de vínculo inválido.' });
     }
     const prev = companionStates.get(code);
-    const updated = mergeCompanionState(prev, {
-      code,
-      lastCompanionAckEpoch: Date.now(),
-      lastCompanionDeviceLabel:
-        typeof req.body?.deviceLabel === 'string' && req.body.deviceLabel.trim()
-          ? req.body.deviceLabel.trim()
-          : prev?.lastCompanionDeviceLabel || 'Android Companion',
-    });
+    const updated = mergeCompanionState(
+      prev,
+      {
+        code,
+        lastCompanionAckEpoch: Date.now(),
+        lastCompanionDeviceLabel:
+          typeof req.body?.deviceLabel === 'string' && req.body.deviceLabel.trim()
+            ? req.body.deviceLabel.trim()
+            : prev?.lastCompanionDeviceLabel || 'Android Companion',
+      },
+      { preserveSyncTimestamps: Boolean(prev) }
+    );
     companionStates.set(code, updated);
     persistCompanionStates();
     return res.json({ ok: true, state: updated });
@@ -1309,6 +1368,26 @@ async function startServer() {
             },
             vapidKeys
           );
+        }
+
+        // Push cloud-executed punch immediately to any paired Android Companion for this user
+        if (execResult.success) {
+          let compDirty = false;
+          for (const [compCode, compState] of companionStates.entries()) {
+            if (compState.userKey && compState.userKey === job.userKey) {
+              const nextComp = applyCloudPunchToCompanionState(compState, {
+                punchTimes: execResult.portalPunches,
+                localShortTime: parts.localShortTime,
+                localRawDate: parts.localRawDate,
+                kind: job.kind,
+                nowMs: execDate.getTime(),
+              });
+              companionStates.set(compCode, nextComp);
+              compDirty = true;
+              broadcastCompanionState(nextComp);
+            }
+          }
+          if (compDirty) persistCompanionStates();
         }
 
         // Tag composite key reference kept in Map

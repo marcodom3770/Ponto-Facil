@@ -42,6 +42,7 @@ import {
   LiveOverlaySnapshot,
   OverlayReminderConfig,
 } from '../utils/overlay-status';
+import { CompanionAutoSyncStatus } from '../utils/companion-bridge';
 import { formatCountdown } from '../utils/punch-rules';
 
 interface MobileWidgetStudioProps {
@@ -66,6 +67,8 @@ interface MobileWidgetStudioProps {
     lastSyncEpoch?: number;
     lastAckEpoch?: number | null;
     lastDeviceLabel?: string | null;
+    autoSyncStatus?: CompanionAutoSyncStatus;
+    lastAutoSyncEpoch?: number | null;
     error?: string;
   };
   onRegenerateCompanionCode: () => void;
@@ -937,6 +940,39 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
                       Novo código
                     </button>
                   </div>
+                </div>
+
+                {/* Live 1-minute auto-sync lifecycle status */}
+                <div
+                  data-testid="companion-autosync-status"
+                  className="pf-surface-muted pf-control-radius border pf-border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        companionStatus.autoSyncStatus === 'active_1m'
+                          ? 'bg-emerald-400 animate-pulse'
+                          : companionStatus.autoSyncStatus === 'stopped_after_exit'
+                            ? 'bg-amber-400'
+                            : 'bg-slate-400'
+                      }`}
+                    />
+                    <span className="font-semibold pf-text-secondary leading-snug">
+                      {companionStatus.autoSyncStatus === 'active_1m'
+                        ? 'Auto-sync 1 min ATIVO (continua com App Web fechado)'
+                        : companionStatus.autoSyncStatus === 'stopped_after_exit'
+                          ? 'Auto-sync pausado após saída · Retorna amanhã na 1ª batida'
+                          : 'Auto-sync 1 min em espera · Inicia na 1ª batida do dia'}
+                    </span>
+                  </div>
+                  {(companionStatus.lastAutoSyncEpoch || companionStatus.lastSyncEpoch) && (
+                    <span className="text-[10px] font-mono pf-text-muted shrink-0">
+                      Último envio:{' '}
+                      {new Date(
+                        companionStatus.lastAutoSyncEpoch || companionStatus.lastSyncEpoch!
+                      ).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                  )}
                 </div>
 
                 <p className="text-xs pf-text-secondary leading-relaxed">

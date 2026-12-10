@@ -60,6 +60,7 @@ import {
   BackupImportMode,
   buildExportBackupPayload,
   parseAndMergeBackupPayload,
+  timeStringToMinutes,
 } from './utils/punch-rules';
 import {
   playPunchSuccessSound,
@@ -155,7 +156,10 @@ import {
 } from './utils/service-worker-client';
 
 import {
+  COMPANION_AUTO_SYNC_INTERVAL_MS,
+  CompanionAutoSyncStatus,
   CompanionStatePayload,
+  computeCompanionAutoSyncStatus,
   generateCompanionCode,
   isCompanionHandlingNotifications,
   normalizeCompanionCode,
@@ -317,6 +321,8 @@ export default function App() {
     lastSyncEpoch?: number;
     lastAckEpoch?: number | null;
     lastDeviceLabel?: string | null;
+    autoSyncStatus?: CompanionAutoSyncStatus;
+    lastAutoSyncEpoch?: number | null;
     error?: string;
   }>({ syncing: false, connected: false });
 
@@ -2957,18 +2963,51 @@ export default function App() {
     [todayPunches, workSchedule, currentDate, privacyMode]
   );
 
+  const latestChronologicalTodayPunch = useMemo(() => {
+    if (todayPunches.length === 0) return undefined;
+    const sorted = [...todayPunches].sort(
+      (a, b) => timeStringToMinutes(a.shortTime || a.time) - timeStringToMinutes(b.shortTime || b.time)
+    );
+    return sorted[sorted.length - 1];
+  }, [todayPunches]);
+
+  const shiftEndedToday = useMemo(
+    () =>
+      Boolean(
+        overlaySnapshot.hasFirstPunchToday &&
+          !lunchActive &&
+          !overlaySnapshot.shiftActiveNow &&
+          (latestChronologicalTodayPunch?.type === 'saida' || todayPunches.length >= 4)
+      ),
+    [
+      overlaySnapshot.hasFirstPunchToday,
+      overlaySnapshot.shiftActiveNow,
+      lunchActive,
+      latestChronologicalTodayPunch?.type,
+      todayPunches.length,
+    ]
+  );
+
+  const lastClientCompanionPostRef = useRef<number>(0);
+
   const syncStateToCompanion = useCallback(
     async (explicitCode?: string, showFeedback = false) => {
       const code = normalizeCompanionCode(explicitCode || companionCode);
       if (!code) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
 
-      const sortedTodayTimes = [...todayPunches]
-        .reverse()
+      const sortedRecords = [...todayPunches].sort(
+        (a, b) => timeStringToMinutes(a.shortTime || a.time) - timeStringToMinutes(b.shortTime || b.time)
+      );
+      const sortedTodayTimes = sortedRecords
         .map((p) => p.shortTime || p.time.slice(0, 5))
         .filter(Boolean);
-      const latestTodayPunch = todayPunches[0];
-      const payload: Partial<CompanionStatePayload> & { code: string } = {
+      const latestTodayPunch = sortedRecords[sortedRecords.length - 1];
+      const nowEpoch = Date.now();
+      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Sao_Paulo';
+      const timezoneOffsetMinutes = new Date(nowEpoch).getTimezoneOffset();
+
+      const payload: Partial<CompanionStatePayload> & { code: string; portalUser?: string } = {
         code,
         webAppUrl: typeof window !== 'undefined' ? window.location.origin : '',
         hasFirstPunchToday: overlaySnapshot.hasFirstPunchToday,
@@ -2987,6 +3026,15 @@ export default function App() {
         workloadReached: overlaySnapshot.isWorkloadReached,
         workloadTargetEpoch: overlaySnapshot.workloadTargetEpoch,
         shiftActiveNow: overlaySnapshot.shiftActiveNow,
+        shiftEndedToday,
+        dateRaw: todayRawStr,
+        timeZone,
+        timezoneOffsetMinutes,
+        anchorEpoch: nowEpoch,
+        anchorWorkedMinutes: overlaySnapshot.workedMinutes,
+        anchorLiveBankMinutes: overlaySnapshot.liveBankTotalMinutes,
+        anchorTodayDeltaMinutes: overlaySnapshot.todayDeltaMinutes,
+        portalUser: usuario.trim() || undefined,
         hourlyBankReminderEnabled: overlayReminderConfig.hourlyBankReminderEnabled,
         nextHourlyBankEpoch: overlayEval.nextHourlyReminderEpoch,
         bankText: `${overlaySnapshot.liveBankFormatted} (${overlaySnapshot.todayDeltaFormatted})`,
@@ -3005,6 +3053,7 @@ export default function App() {
         },
       };
 
+      lastClientCompanionPostRef.current = nowEpoch;
       setCompanionStatus((prev) => ({ ...prev, syncing: true, error: undefined }));
       try {
         const res = await fetch(
@@ -3035,6 +3084,8 @@ export default function App() {
             lastSyncEpoch: data.state!.updatedAtEpoch,
             lastAckEpoch: data.state!.lastCompanionAckEpoch,
             lastDeviceLabel: data.state!.lastCompanionDeviceLabel,
+            autoSyncStatus: data.state!.autoSyncStatus,
+            lastAutoSyncEpoch: data.state!.lastAutoSyncEpoch,
           }));
           if (showFeedback) {
             showTimedToast(`📱 Estado e tema enviados ao App Companion (${code})!`);
@@ -3057,10 +3108,13 @@ export default function App() {
     [
       companionCode,
       todayPunches,
+      todayRawStr,
+      usuario,
       lunchActive,
       lunchStartEpoch,
       lunchTargetEpoch,
       expectedEndTimeStr,
+      shiftEndedToday,
       overlayReminderConfig.overlayMode,
       overlayReminderConfig.hourlyBankReminderEnabled,
       overlayReminderConfig.suppressWebWhenCompanionActive,
@@ -3075,6 +3129,8 @@ export default function App() {
       overlaySnapshot.isWorkloadReached,
       overlaySnapshot.workloadTargetEpoch,
       overlaySnapshot.shiftActiveNow,
+      overlaySnapshot.liveBankTotalMinutes,
+      overlaySnapshot.todayDeltaMinutes,
       overlaySnapshot.liveBankFormatted,
       overlaySnapshot.todayDeltaFormatted,
       overlayEval.nextHourlyReminderEpoch,
@@ -3090,11 +3146,13 @@ export default function App() {
 
   const companionSyncKey = [
     companionCode,
+    todayRawStr,
     todayPunches.length,
-    todayPunches[0]?.id || '',
-    todayPunches[0]?.shortTime || '',
-    todayPunches[0]?.type || '',
+    latestChronologicalTodayPunch?.id || '',
+    latestChronologicalTodayPunch?.shortTime || '',
+    latestChronologicalTodayPunch?.type || '',
     overlaySnapshot.hasFirstPunchToday,
+    shiftEndedToday,
     lunchActive,
     lunchStartEpoch ?? 0,
     lunchTargetEpoch ?? 0,
@@ -3128,6 +3186,19 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [companionSyncKey, syncStateToCompanion]);
 
+  // 1-minute active workday heartbeat from Web App -> Companion (starts after 1st punch, stops after `saida`, resumes next day)
+  useEffect(() => {
+    if (!overlaySnapshot.hasFirstPunchToday || shiftEndedToday) {
+      return;
+    }
+    const interval = setInterval(() => {
+      if (Date.now() - lastClientCompanionPostRef.current >= COMPANION_AUTO_SYNC_INTERVAL_MS - 5000) {
+        void syncStateToCompanion();
+      }
+    }, COMPANION_AUTO_SYNC_INTERVAL_MS);
+    return () => clearInterval(interval);
+  }, [overlaySnapshot.hasFirstPunchToday, shiftEndedToday, syncStateToCompanion]);
+
   // Refresh Companion device ack badge & bidirectional overlayMode changes from Android
   useEffect(() => {
     const pollAck = async () => {
@@ -3153,6 +3224,8 @@ export default function App() {
             lastSyncEpoch: serverState.updatedAtEpoch,
             lastAckEpoch: serverState.lastCompanionAckEpoch,
             lastDeviceLabel: serverState.lastCompanionDeviceLabel,
+            autoSyncStatus: serverState.autoSyncStatus,
+            lastAutoSyncEpoch: serverState.lastAutoSyncEpoch,
           }));
           if (
             Date.now() - lastLocalOverlayModeChangeRef.current > 4000 &&
@@ -3672,6 +3745,14 @@ export default function App() {
               companionCode={companionCode}
               companionStatus={{
                 ...companionStatus,
+                autoSyncStatus:
+                  companionStatus.autoSyncStatus ??
+                  computeCompanionAutoSyncStatus({
+                    hasFirstPunchToday: overlaySnapshot.hasFirstPunchToday,
+                    shiftEndedToday,
+                    lastPunchType: latestChronologicalTodayPunch?.type || '',
+                    shiftActiveNow: overlaySnapshot.shiftActiveNow,
+                  }),
                 notificationsDelegated: companionHandlingNotifications,
               }}
               onRegenerateCompanionCode={handleRegenerateCompanionCode}

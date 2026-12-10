@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  advanceCompanionStateOneMinute,
+  applyCloudPunchToCompanionState,
+  COMPANION_AUTO_SYNC_INTERVAL_MS,
+  computeCompanionAutoSyncStatus,
   generateCompanionCode,
   isCompanionHandlingNotifications,
   mergeCompanionState,
   normalizeCompanionCode,
+  rolloverCompanionStateForNewDay,
   sanitizeWebAppUrl,
   shouldStayInCompanionStandby,
   shouldTriggerLunchOverlay,
@@ -54,6 +59,7 @@ test('mergeCompanionState enforces standby until first punch, merges overlayMode
   assert.equal(standby.overlayMode, 'simplified');
   assert.equal(standby.theme.accentHex, '#22d3ee');
   assert.equal(standby.theme.backgroundStyle, 'color_rain');
+  assert.equal(standby.autoSyncStatus, 'standby');
 
   // 2. Active shift & automatic lunch confirmed -> lunch overlay opens
   const lunch = mergeCompanionState(standby, {
@@ -71,6 +77,7 @@ test('mergeCompanionState enforces standby until first punch, merges overlayMode
   assert.equal(shouldTriggerLunchOverlay(lunch), true);
   assert.equal(lunch.overlayMode, 'simplified');
   assert.equal(lunch.theme.backgroundStyle, 'color_rain');
+  assert.equal(lunch.autoSyncStatus, 'active_1m');
 
   // 3. Return punch confirmed -> lunchActive turns false and overlay dismisses
   const returned = mergeCompanionState(lunch, {
@@ -87,6 +94,150 @@ test('mergeCompanionState enforces standby until first punch, merges overlayMode
   assert.equal(returned.lastCompanionAckEpoch, 99999);
   assert.equal(shouldTriggerLunchOverlay(returned), false);
   assert.equal(returned.remainingWorkText, 'Falta 04h 35m');
+});
+
+test('1-minute companion auto-sync lifecycle: standby -> active 60s ticks -> stops on saida -> resets next day', () => {
+  const t0 = 1_765_364_400_000; // Base epoch
+
+  // 1. Standby before 1st punch: must NOT auto-tick
+  const standby = mergeCompanionState(
+    undefined,
+    {
+      code: 'PF-555000',
+      dateRaw: '2026-12-10',
+      timeZone: 'America/Sao_Paulo',
+      hasFirstPunchToday: false,
+      expectedMinutes: 528,
+      workedMinutes: 0,
+      remainingWorkMinutes: 528,
+      shiftActiveNow: false,
+    },
+    { nowMs: t0 }
+  );
+  assert.equal(computeCompanionAutoSyncStatus(standby), 'standby');
+  assert.equal(advanceCompanionStateOneMinute(standby, t0 + 120_000), null);
+
+  // 2. First punch recorded: transitions to active_1m, does not fire before 60s
+  const active = mergeCompanionState(
+    standby,
+    {
+      code: 'PF-555000',
+      dateRaw: '2026-12-10',
+      hasFirstPunchToday: true,
+      shiftActiveNow: true,
+      shiftEndedToday: false,
+      lastPunchType: 'entrada',
+      lastPunchShortTime: '08:00',
+      todayPunchesSummary: '08:00',
+      expectedMinutes: 528,
+      workedMinutes: 10,
+      remainingWorkMinutes: 518,
+      predictedExitStr: '17:48',
+      anchorEpoch: t0,
+      anchorWorkedMinutes: 10,
+      anchorLiveBankMinutes: 120,
+      anchorTodayDeltaMinutes: -518,
+      bankText: '+02h 00m (-08h 38m)',
+    },
+    { nowMs: t0 }
+  );
+  assert.equal(active.autoSyncStatus, 'active_1m');
+  assert.equal(advanceCompanionStateOneMinute(active, t0 + 59_000), null);
+
+  // 3. At +60s while Web App is closed -> advances workedMinutes, remaining, bankText
+  const tick1 = advanceCompanionStateOneMinute(active, t0 + COMPANION_AUTO_SYNC_INTERVAL_MS);
+  assert.ok(tick1);
+  assert.equal(tick1.workedMinutes, 11);
+  assert.equal(tick1.remainingWorkMinutes, 517);
+  assert.equal(tick1.remainingWorkText, 'Falta 08h 37m');
+  assert.equal(tick1.bankText, '+02h 01m (-08h 37m)');
+  assert.equal(tick1.eventSeq, active.eventSeq + 1);
+  assert.equal(tick1.lastAutoSyncEpoch, t0 + COMPANION_AUTO_SYNC_INTERVAL_MS);
+
+  // 4. Clocked out (`saida`): stops 1-minute auto-sync completely
+  const ended = mergeCompanionState(
+    tick1,
+    {
+      code: 'PF-555000',
+      hasFirstPunchToday: true,
+      shiftActiveNow: false,
+      shiftEndedToday: true,
+      lastPunchType: 'saida',
+      lastPunchShortTime: '17:48',
+      todayPunchesSummary: '08:00 · 12:00 · 13:00 · 17:48',
+      workedMinutes: 528,
+      remainingWorkMinutes: 0,
+      workloadPercent: 100,
+      workloadReached: true,
+    },
+    { nowMs: t0 + 180_000 }
+  );
+  assert.equal(ended.autoSyncStatus, 'stopped_after_exit');
+  assert.equal(advanceCompanionStateOneMinute(ended, t0 + 600_000), null);
+
+  // 5. Next calendar day rollover -> resets into standby until tomorrow's 1st punch
+  const rolled = rolloverCompanionStateForNewDay(ended, '2026-12-11', t0 + 86_400_000);
+  assert.equal(rolled.dateRaw, '2026-12-11');
+  assert.equal(rolled.hasFirstPunchToday, false);
+  assert.equal(rolled.shiftEndedToday, false);
+  assert.equal(rolled.autoSyncStatus, 'standby');
+  assert.equal(rolled.todayPunchesSummary, 'Sem batidas hoje');
+  assert.equal(advanceCompanionStateOneMinute(rolled, t0 + 86_520_000), null);
+
+  // 6. Next day's 1st punch arrives from cloud auto-punch -> resumes active_1m!
+  const nextDayFirst = applyCloudPunchToCompanionState(rolled, {
+    punchTimes: ['08:00'],
+    localShortTime: '08:00',
+    localRawDate: '2026-12-11',
+    kind: 'scheduled',
+    nowMs: t0 + 86_600_000,
+  });
+  assert.equal(nextDayFirst.hasFirstPunchToday, true);
+  assert.equal(nextDayFirst.autoSyncStatus, 'active_1m');
+  assert.equal(nextDayFirst.lastPunchType, 'entrada');
+
+  // 7. 4th punch on cloud auto-punch -> stops again!
+  const nextDayExit = applyCloudPunchToCompanionState(nextDayFirst, {
+    punchTimes: ['08:00', '12:00', '13:00', '17:48'],
+    localShortTime: '17:48',
+    localRawDate: '2026-12-11',
+    kind: 'scheduled',
+    nowMs: t0 + 90_000_000,
+  });
+  assert.equal(nextDayExit.lastPunchType, 'saida');
+  assert.equal(nextDayExit.autoSyncStatus, 'stopped_after_exit');
+  assert.equal(advanceCompanionStateOneMinute(nextDayExit, t0 + 90_120_000), null);
+});
+
+test('mergeCompanionState preserves eventSeq and auto-sync timestamps on companion ACK updates', () => {
+  const t0 = 1_765_364_400_000;
+  const active = mergeCompanionState(
+    undefined,
+    {
+      code: 'PF-111222',
+      hasFirstPunchToday: true,
+      shiftActiveNow: true,
+      workedMinutes: 30,
+      expectedMinutes: 528,
+    },
+    { nowMs: t0 }
+  );
+
+  const acked = mergeCompanionState(
+    active,
+    {
+      code: 'PF-111222',
+      lastCompanionAckEpoch: t0 + 25_000,
+      lastCompanionDeviceLabel: 'Xiaomi Redmi',
+    },
+    { preserveSyncTimestamps: true, nowMs: t0 + 25_000 }
+  );
+
+  assert.equal(acked.eventSeq, active.eventSeq);
+  assert.equal(acked.updatedAtEpoch, active.updatedAtEpoch);
+  assert.equal(acked.lastAutoSyncEpoch, active.lastAutoSyncEpoch);
+  assert.equal(acked.lastCompanionAckEpoch, t0 + 25_000);
+  assert.equal(acked.lastCompanionDeviceLabel, 'Xiaomi Redmi');
 });
 
 test('isCompanionHandlingNotifications suppresses web notifications only when companion is active and suppression is enabled', () => {
