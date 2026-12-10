@@ -36,6 +36,13 @@ import {
   getStaticCacheControlHeader,
   NO_STORE_CACHE_CONTROL,
 } from './src/utils/cache-policy';
+import {
+  CompanionStatePayload,
+  generateCompanionCode,
+  mergeCompanionState,
+  normalizeCompanionCode,
+  sanitizeWebAppUrl,
+} from './src/utils/companion-bridge';
 import type { ScheduledPunchMode, ScheduledPunchRecurrence, ServerAutoPunchExecution } from './src/utils/auto-scheduler';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -464,7 +471,7 @@ async function startServer() {
   const isProduction = process.env.NODE_ENV === 'production';
 
   // Apply JSON body parser ONLY to internal app API routes (never to proxied LG/Norber /api/* routes!)
-  app.use(['/api/portal', '/api/ponto', '/api/push', '/api/auto-punch'], express.json());
+  app.use(['/api/portal', '/api/ponto', '/api/push', '/api/auto-punch', '/api/companion'], express.json());
 
   // Health endpoint
   app.get('/api/health', (_req, res) => {
@@ -869,15 +876,200 @@ async function startServer() {
     const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
     const defaultOrigin = `${proto}://${host}`;
     const rawParam = typeof req.query.appUrl === 'string' ? req.query.appUrl.trim() : '';
-    const appUrl = /^https?:\/\/[a-z0-9.-]+(:\d+)?(\/[^\s"]*)?$/i.test(rawParam)
-      ? rawParam.replace(/\/+$/, '')
-      : defaultOrigin;
+    const appUrl = sanitizeWebAppUrl(rawParam, defaultOrigin);
+    const pairCode = normalizeCompanionCode(req.query.pairCode) || 'PF-000000';
 
-    const zipBuffer = buildAndroidNativeWrapperZip(appUrl);
+    const zipBuffer = buildAndroidNativeWrapperZip(appUrl, pairCode);
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="PontoFacilAndroid.zip"');
+    res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Length', String(zipBuffer.length));
     return res.send(zipBuffer);
+  });
+
+  // ── ANDROID COMPANION BIDIRECTIONAL BRIDGE (SSE + HTTP POLLING) ─────────
+  const companionStoragePath = process.env.PONTOFACIL_COMPANION_FILE?.trim()
+    ? path.resolve(process.env.PONTOFACIL_COMPANION_FILE.trim())
+    : path.resolve(__dirname, '.pontofacil-companion-state.json');
+  const companionStates = new Map<string, CompanionStatePayload>();
+  const companionSseClients = new Map<string, Set<Response>>();
+
+  try {
+    if (fs.existsSync(companionStoragePath)) {
+      const rawComp = JSON.parse(fs.readFileSync(companionStoragePath, 'utf8'));
+      if (Array.isArray(rawComp)) {
+        const cutoff = Date.now() - 7 * 24 * 3600 * 1000;
+        for (const item of rawComp as CompanionStatePayload[]) {
+          const norm = normalizeCompanionCode(item?.code);
+          if (norm && (item.updatedAtEpoch || 0) > cutoff) {
+            companionStates.set(norm, { ...item, code: norm });
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore corrupted companion cache
+  }
+
+  const persistCompanionStates = () => {
+    try {
+      const list = [...companionStates.values()].slice(-200);
+      fs.writeFileSync(companionStoragePath, JSON.stringify(list, null, 2), 'utf8');
+    } catch {
+      // Non-fatal in read-only filesystems
+    }
+  };
+
+  const broadcastCompanionState = (state: CompanionStatePayload) => {
+    const listeners = companionSseClients.get(state.code);
+    if (!listeners || listeners.size === 0) return;
+    const payloadLine = `event: state\ndata: ${JSON.stringify(state)}\n\n`;
+    for (const clientRes of listeners) {
+      try {
+        clientRes.write(payloadLine);
+      } catch {
+        listeners.delete(clientRes);
+      }
+    }
+  };
+
+  app.use('/api/companion', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      try {
+        const parsedOrigin = new URL(origin);
+        const h = parsedOrigin.hostname.toLowerCase();
+        const isAllowedOrigin =
+          (parsedOrigin.protocol === 'https:' &&
+            (h.endsWith('.github.io') ||
+              h.endsWith('.run.app') ||
+              h.endsWith('.onrender.com') ||
+              h.endsWith('.railway.app') ||
+              h.endsWith('.fly.dev') ||
+              h.endsWith('.vercel.app') ||
+              h.endsWith('.netlify.app'))) ||
+          (parsedOrigin.protocol === 'http:' && (h === 'localhost' || h === '127.0.0.1'));
+        if (isAllowedOrigin) {
+          res.setHeader('Access-Control-Allow-Origin', origin);
+          res.setHeader('Vary', 'Origin');
+          res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+        }
+      } catch {
+        // Ignore malformed Origin header
+      }
+    }
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+    return next();
+  });
+
+  app.post('/api/companion/pair', (req, res) => {
+    const code = normalizeCompanionCode(req.body?.code) || generateCompanionCode();
+    const existing = companionStates.get(code);
+    if (existing) {
+      return res.json({ ok: true, code, state: existing });
+    }
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+    const initial = mergeCompanionState(undefined, {
+      code,
+      webAppUrl: req.body?.webAppUrl || `${proto}://${host}`,
+    });
+    companionStates.set(code, initial);
+    persistCompanionStates();
+    return res.json({ ok: true, code, state: initial });
+  });
+
+  app.post('/api/companion/state', (req, res) => {
+    const code = normalizeCompanionCode(req.body?.code);
+    if (!code) {
+      return res.status(400).json({ ok: false, error: 'Código de vínculo inválido.' });
+    }
+    const prev = companionStates.get(code);
+    const merged = mergeCompanionState(prev, { ...(req.body || {}), code });
+    companionStates.set(code, merged);
+    persistCompanionStates();
+    broadcastCompanionState(merged);
+    return res.json({ ok: true, state: merged });
+  });
+
+  app.get('/api/companion/state', (req, res) => {
+    const code = normalizeCompanionCode(req.query.code);
+    if (!code) {
+      return res.status(400).json({ ok: false, error: 'Código de vínculo ausente ou inválido.' });
+    }
+    const state = companionStates.get(code);
+    if (!state) {
+      return res.json({ ok: true, state: null });
+    }
+    return res.json({ ok: true, state });
+  });
+
+  app.get('/api/companion/stream', (req, res) => {
+    const code = normalizeCompanionCode(req.query.code);
+    if (!code) {
+      return res.status(400).json({ ok: false, error: 'Código de vínculo inválido.' });
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let listeners = companionSseClients.get(code);
+    if (!listeners) {
+      listeners = new Set<Response>();
+      companionSseClients.set(code, listeners);
+    }
+    listeners.add(res);
+
+    const current = companionStates.get(code);
+    if (current) {
+      res.write(`event: state\ndata: ${JSON.stringify(current)}\n\n`);
+    } else {
+      res.write(`: connected\n\n`);
+    }
+
+    const pingInterval = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(pingInterval);
+      }
+    }, 20_000);
+
+    req.on('close', () => {
+      clearInterval(pingInterval);
+      const setForCode = companionSseClients.get(code);
+      if (setForCode) {
+        setForCode.delete(res);
+        if (setForCode.size === 0) {
+          companionSseClients.delete(code);
+        }
+      }
+    });
+  });
+
+  app.post('/api/companion/ack', (req, res) => {
+    const code = normalizeCompanionCode(req.body?.code);
+    if (!code) {
+      return res.status(400).json({ ok: false, error: 'Código de vínculo inválido.' });
+    }
+    const prev = companionStates.get(code);
+    const updated = mergeCompanionState(prev, {
+      code,
+      lastCompanionAckEpoch: Date.now(),
+      lastCompanionDeviceLabel:
+        typeof req.body?.deviceLabel === 'string' && req.body.deviceLabel.trim()
+          ? req.body.deviceLabel.trim()
+          : prev?.lastCompanionDeviceLabel || 'Android Companion',
+    });
+    companionStates.set(code, updated);
+    persistCompanionStates();
+    return res.json({ ok: true, state: updated });
   });
 
   app.get('/api/project/download-zip', (_req, res) => {

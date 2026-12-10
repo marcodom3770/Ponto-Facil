@@ -19,6 +19,9 @@ import {
   AppWindow,
   ChevronDown,
   ChevronUp,
+  Copy,
+  Check,
+  Link2,
 } from 'lucide-react';
 import {
   PunchRecord,
@@ -51,6 +54,17 @@ interface MobileWidgetStudioProps {
   overlaySnapshot: LiveOverlaySnapshot;
   overlayConfig: OverlayReminderConfig;
   hourlyRemainingSeconds: number;
+  companionCode: string;
+  companionStatus: {
+    syncing: boolean;
+    eventSeq?: number;
+    lastSyncEpoch?: number;
+    lastAckEpoch?: number | null;
+    lastDeviceLabel?: string | null;
+    error?: string;
+  };
+  onRegenerateCompanionCode: () => void;
+  onSyncCompanionNow: () => Promise<void>;
   onUpdateOverlayConfig: (patch: Partial<OverlayReminderConfig>) => void;
   onTriggerHourlyBankReminderNow: () => void;
   onTogglePinWidget: (pinned: boolean) => Promise<void>;
@@ -71,6 +85,10 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
   overlaySnapshot,
   overlayConfig,
   hourlyRemainingSeconds,
+  companionCode,
+  companionStatus,
+  onRegenerateCompanionCode,
+  onSyncCompanionNow,
   onUpdateOverlayConfig,
   onTriggerHourlyBankReminderNow,
   onTogglePinWidget,
@@ -84,6 +102,7 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
   const [pushReady, setPushReady] = useState(false);
   const [isPushBusy, setIsPushBusy] = useState(false);
   const [showAndroidGuide, setShowAndroidGuide] = useState(true);
+  const [copiedCode, setCopiedCode] = useState(false);
 
   const payload = buildWidgetPayload(todayPunches, schedule, currentDate, privacyMode);
   const caps = detectWidgetCapabilities();
@@ -137,9 +156,22 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
   };
 
   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
-  const androidDownloadUrl = `/api/android-wrapper/download${
-    currentOrigin ? `?appUrl=${encodeURIComponent(currentOrigin)}` : ''
+  const androidDownloadUrl = `/api/android-wrapper/download?pairCode=${encodeURIComponent(
+    companionCode
+  )}${currentOrigin ? `&appUrl=${encodeURIComponent(currentOrigin)}` : ''}`;
+  const companionDeepLink = `pontofacil://pair?code=${encodeURIComponent(companionCode)}${
+    currentOrigin ? `&url=${encodeURIComponent(currentOrigin)}` : ''
   }`;
+
+  const handleCopyCompanionCode = async () => {
+    try {
+      await navigator.clipboard.writeText(companionCode);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2000);
+    } catch {
+      setSyncMessage(`Código de vínculo: ${companionCode}`);
+    }
+  };
 
   const handleTogglePin = async () => {
     setIsSyncing(true);
@@ -702,8 +734,8 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
             </div>
           </div>
 
-          {/* Option 3: Native Android App with SYSTEM_ALERT_WINDOW Overlay */}
-          <div className="pf-surface border pf-card-radius p-5 space-y-3">
+          {/* Option 3: Pure Native Android Companion App (Notifications, Lunch Overlay & Home Widget) */}
+          <div className="pf-surface border pf-card-radius p-5 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
                 <div className="p-2 pf-control-radius pf-bg-accent-soft pf-text-accent border pf-border-accent">
@@ -711,21 +743,25 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
                 </div>
                 <div>
                   <h4 className="text-sm font-bold">
-                    3. App Nativo Android com Sobreposição Automática
+                    3. App Companion Android (Notificações, Sobreposição &amp; Widget)
                   </h4>
                   <p className="text-xs pf-text-muted">
-                    Por segurança do Android, nenhum navegador/PWA consegue abrir sozinho por cima de outros apps. Para abertura automática real no fim do almoço, use o envoltório Android nativo.
+                    App nativo sem navegador interno: recebe suas batidas deste App Web em tempo real, abre a sobreposição automática na tela durante todo o almoço e redireciona você de volta ao App Web na hora de bater o ponto.
                   </p>
                 </div>
               </div>
               <span
                 className={`text-[10px] font-mono font-bold px-2 py-0.5 pf-control-radius shrink-0 border ${
-                  androidOverlay.isNativeWrapper
+                  companionStatus.lastAckEpoch
                     ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
                     : 'pf-bg-accent-soft pf-text-accent border pf-border-accent'
                 }`}
               >
-                {androidOverlay.isNativeWrapper ? 'App Nativo Ativo' : 'APK Sobreposição'}
+                {companionStatus.lastAckEpoch
+                  ? `Vinculado · ${companionStatus.lastDeviceLabel || 'Android'}`
+                  : companionStatus.eventSeq
+                    ? `Pronto · Seq #${companionStatus.eventSeq}`
+                    : 'Companion Nativo'}
               </span>
             </div>
 
@@ -747,12 +783,70 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
               </div>
             ) : (
               <div className="space-y-3">
+                {/* Pairing Code Box */}
+                <div className="pf-surface-muted pf-control-radius border pf-border p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div className="shrink-0">
+                    <div className="text-[10px] font-bold uppercase tracking-wider pf-text-muted whitespace-nowrap">
+                      Vínculo Web ↔ Companion
+                    </div>
+                    <div className="flex items-center gap-2 mt-0.5">
+                      <span
+                        data-testid="companion-pair-code"
+                        className="font-mono text-lg font-black tracking-wider pf-text-accent"
+                      >
+                        {companionCode}
+                      </span>
+                      {companionStatus.lastAckEpoch && (
+                        <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                          • Celular conectado
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleCopyCompanionCode}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 pf-surface border pf-border pf-control-radius text-xs font-bold hover:opacity-90 cursor-pointer"
+                    >
+                      {copiedCode ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-500" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedCode ? 'Copiado!' : 'Copiar'}</span>
+                    </button>
+                    <a
+                      href={companionDeepLink}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 pf-bg-accent-soft pf-text-accent border pf-border-accent pf-control-radius text-xs font-bold hover:opacity-90 cursor-pointer"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Vincular App</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void onSyncCompanionNow()}
+                      disabled={companionStatus.syncing}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 pf-surface border pf-border pf-control-radius text-xs font-bold hover:opacity-90 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${companionStatus.syncing ? 'animate-spin' : ''}`}
+                      />
+                      <span>Sincronizar</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onRegenerateCompanionCode}
+                      className="px-2 py-1.5 pf-text-muted hover:pf-text-accent text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      Novo código
+                    </button>
+                  </div>
+                </div>
+
                 <p className="text-xs pf-text-secondary leading-relaxed">
-                  Como este servidor web não possui o compilador Android SDK, não é possível gerar o{' '}
-                  <code className="pf-text-accent">.apk</code> pronto diretamente aqui. O{' '}
-                  <code className="pf-text-accent">.zip</code> traz o projeto Kotlin completo (com{' '}
-                  <code className="pf-text-accent">SYSTEM_ALERT_WINDOW</code> + compilador automático na nuvem) para você gerar o{' '}
-                  <code className="pf-text-accent">app-debug.apk</code> em poucos minutos.
+                  <strong>Sobre o APK pronto no .zip:</strong> este servidor web não possui o SDK do Android/Java instalado para assinar um <code className="pf-text-accent">.apk</code> binário diretamente na hora. Porém o <code className="pf-text-accent">PontoFacilAndroid.zip</code> já vem com o código de vínculo <code className="pf-text-accent">{companionCode}</code> gravado e um compilador grátis na nuvem (GitHub Actions) para você baixar o <code className="pf-text-accent">app-debug.apk</code> direto pelo celular, sem precisar usar o Android Studio no PC.
                 </p>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -762,14 +856,14 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
                     className="inline-flex items-center gap-2 px-4 py-2 pf-btn-accent pf-control-radius text-xs font-extrabold transition cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Baixar Projeto Android (.zip)</span>
+                    <span>Baixar App Companion (.zip)</span>
                   </a>
                   <button
                     type="button"
                     onClick={() => setShowAndroidGuide((v) => !v)}
                     className="inline-flex items-center gap-1.5 px-3 py-2 pf-surface-muted border pf-border pf-control-radius text-xs font-bold hover:opacity-90 cursor-pointer"
                   >
-                    <span>Como instalar após extrair</span>
+                    <span>Como gerar o .apk sem Android Studio</span>
                     {showAndroidGuide ? (
                       <ChevronUp className="w-3.5 h-3.5" />
                     ) : (
@@ -781,10 +875,10 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
                 {showAndroidGuide && (
                   <div className="pf-surface-muted pf-control-radius border pf-border p-3.5 space-y-2.5 text-[11px] pf-text-secondary leading-relaxed">
                     <div className="font-bold pf-text-accent">
-                      Não tente instalar o .zip direto no celular — transforme em .apk assim:
+                      Não tente instalar o .zip direto no celular — gere o .apk grátis assim:
                     </div>
                     <div>
-                      <strong>Pelo celular (grátis, sem PC, usando GitHub):</strong>
+                      <strong>Pelo celular (sem PC / sem Android Studio, via GitHub):</strong>
                       <ol className="list-decimal list-inside space-y-0.5 mt-1">
                         <li>Extraia o <code className="pf-text-accent">PontoFacilAndroid.zip</code>.</li>
                         <li>
@@ -792,8 +886,8 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
                           <code className="pf-text-accent">PontoFacilAndroid</code> (incluindo <code className="pf-text-accent">.github</code>).
                         </li>
                         <li>
-                          Abra a aba <strong>Actions &gt; Gerar APK PontoFacil &gt; Run workflow</strong> e baixe o{' '}
-                          <strong>PontoFacil-APK</strong> (<code className="pf-text-accent">app-debug.apk</code>) pronto para instalar.
+                          Abra a aba <strong>Actions &gt; Gerar APK PontoFacil Companion &gt; Run workflow</strong> e baixe o{' '}
+                          <strong>PontoFacil-Companion-APK</strong> (<code className="pf-text-accent">app-debug.apk</code>) pronto para instalar.
                         </li>
                       </ol>
                     </div>
@@ -810,8 +904,7 @@ export const MobileWidgetStudio: React.FC<MobileWidgetStudioProps> = ({
                       </ol>
                     </div>
                     <div className="pt-1 border-t pf-border text-[10px] pf-text-muted">
-                      Após instalar o APK, abra as Configurações do Android &gt; Apps &gt; PontoFácil e ative{' '}
-                      <strong>&ldquo;Exibir sobre outros apps&rdquo;</strong>.
+                      Após instalar: libere &ldquo;Exibir sobre outros apps&rdquo;, adicione o Widget na tela inicial e toque em <strong>Vincular App</strong> acima. Toda batida no App Web abrirá o alerta/sobreposição de almoço e, ao zerar, o celular abrirá o App Web direto na tela de bater ponto.
                     </div>
                   </div>
                 )}

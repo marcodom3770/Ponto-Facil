@@ -153,11 +153,18 @@ import {
   MobileNotificationStatus,
 } from './utils/service-worker-client';
 
+import {
+  CompanionStatePayload,
+  generateCompanionCode,
+  normalizeCompanionCode,
+} from './utils/companion-bridge';
+
 const STORAGE_KEYS = {
   CREDS: 'ponto_pernambucanas_creds_v1',
   HISTORY: 'ponto_pernambucanas_history_v1',
   ACTIVE_LUNCH: 'ponto_pernambucanas_lunch_v1',
   CONFIG: 'ponto_pernambucanas_config_v1',
+  COMPANION_CODE: 'ponto_pernambucanas_companion_code_v1',
 };
 
 const PORTAL_URL =
@@ -289,6 +296,26 @@ export default function App() {
     syncing: boolean;
     error?: string;
   }>({ activeCount: 0, backendAvailable: null, syncing: false });
+  const [companionCode, setCompanionCode] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('ponto_pernambucanas_companion_code_v1');
+      const norm = normalizeCompanionCode(saved);
+      if (norm) return norm;
+      const fresh = generateCompanionCode();
+      localStorage.setItem('ponto_pernambucanas_companion_code_v1', fresh);
+      return fresh;
+    } catch {
+      return generateCompanionCode();
+    }
+  });
+  const [companionStatus, setCompanionStatus] = useState<{
+    syncing: boolean;
+    eventSeq?: number;
+    lastSyncEpoch?: number;
+    lastAckEpoch?: number | null;
+    lastDeviceLabel?: string | null;
+    error?: string;
+  }>({ syncing: false });
   const processedCloudExecIdsRef = useRef<string[]>([]);
   const lastPunchSuccessEpochRef = useRef<number>(0);
   const initialCloudPullDoneRef = useRef<boolean>(false);
@@ -2330,7 +2357,11 @@ export default function App() {
 
     const params = new URLSearchParams(window.location.search);
     if (params.get('action') === 'bater_ponto') {
+      const fromSource = params.get('from') || '';
       window.history.replaceState({}, document.title, window.location.pathname);
+      if (fromSource.startsWith('lunch')) {
+        showTimedToast('⏰ App Companion solicitou o registro do retorno do almoço!');
+      }
       setTimeout(() => handleInitiatePunch(), 600);
     }
 
@@ -2813,6 +2844,164 @@ export default function App() {
     [todayPunches, workSchedule, currentDate, privacyMode]
   );
 
+  const syncStateToCompanion = useCallback(
+    async (explicitCode?: string, showFeedback = false) => {
+      const code = normalizeCompanionCode(explicitCode || companionCode);
+      if (!code) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+      const sortedTodayTimes = [...todayPunches]
+        .reverse()
+        .map((p) => p.shortTime || p.time.slice(0, 5))
+        .filter(Boolean);
+      const latestTodayPunch = todayPunches[0];
+      const payload: Partial<CompanionStatePayload> & { code: string } = {
+        code,
+        webAppUrl: typeof window !== 'undefined' ? window.location.origin : '',
+        lunchActive,
+        lunchStartEpoch,
+        lunchTargetEpoch,
+        expectedLunchEndStr: expectedEndTimeStr || '--:--',
+        workedText: overlaySnapshot.workloadStatusText,
+        workloadReached: overlaySnapshot.isWorkloadReached,
+        bankText: `${overlaySnapshot.liveBankFormatted} (${overlaySnapshot.todayDeltaFormatted})`,
+        nextPunchLabel: miniWidgetPayload.nextPunchLabel,
+        todayPunchesSummary:
+          sortedTodayTimes.length > 0 ? sortedTodayTimes.join(' · ') : 'Sem batidas hoje',
+        lastPunchType: latestTodayPunch?.type || '',
+        lastPunchShortTime: latestTodayPunch?.shortTime || '',
+        autoOpenWebOnLunchEnd: true,
+      };
+
+      setCompanionStatus((prev) => ({ ...prev, syncing: true, error: undefined }));
+      try {
+        const res = await fetch(
+          buildCloudApiUrl('/api/companion/state', autoPunchConfig.cloudServerUrl),
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          }
+        );
+        const contentType = res.headers.get('content-type') || '';
+        const data = contentType.includes('application/json')
+          ? ((await res.json().catch(() => ({}))) as {
+              ok?: boolean;
+              state?: CompanionStatePayload;
+              error?: string;
+            })
+          : {};
+        if (res.ok && data.ok && data.state) {
+          setCompanionStatus({
+            syncing: false,
+            eventSeq: data.state.eventSeq,
+            lastSyncEpoch: data.state.updatedAtEpoch,
+            lastAckEpoch: data.state.lastCompanionAckEpoch,
+            lastDeviceLabel: data.state.lastCompanionDeviceLabel,
+          });
+          if (showFeedback) {
+            showTimedToast(`📱 Estado enviado ao App Companion (${code})!`);
+          }
+        } else {
+          setCompanionStatus((prev) => ({
+            ...prev,
+            syncing: false,
+            error: data.error || 'Servidor não respondeu ao vínculo Companion.',
+          }));
+        }
+      } catch {
+        setCompanionStatus((prev) => ({
+          ...prev,
+          syncing: false,
+          error: 'Sem conexão com o backend Companion.',
+        }));
+      }
+    },
+    [
+      companionCode,
+      todayPunches,
+      lunchActive,
+      lunchStartEpoch,
+      lunchTargetEpoch,
+      expectedEndTimeStr,
+      overlaySnapshot.workloadStatusText,
+      overlaySnapshot.isWorkloadReached,
+      overlaySnapshot.liveBankFormatted,
+      overlaySnapshot.todayDeltaFormatted,
+      miniWidgetPayload.nextPunchLabel,
+      autoPunchConfig.cloudServerUrl,
+      showTimedToast,
+    ]
+  );
+
+  const companionSyncKey = [
+    companionCode,
+    todayPunches.length,
+    todayPunches[0]?.id || '',
+    todayPunches[0]?.shortTime || '',
+    todayPunches[0]?.type || '',
+    lunchActive,
+    lunchStartEpoch ?? 0,
+    lunchTargetEpoch ?? 0,
+    expectedEndTimeStr,
+    overlaySnapshot.workedMinutes,
+    overlaySnapshot.isWorkloadReached,
+    overlaySnapshot.liveBankFormatted,
+  ].join('|');
+
+  const lastCompanionSyncKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (companionSyncKey === lastCompanionSyncKeyRef.current) return;
+    lastCompanionSyncKeyRef.current = companionSyncKey;
+    const timer = setTimeout(() => {
+      void syncStateToCompanion();
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [companionSyncKey, syncStateToCompanion]);
+
+  // Refresh Companion device ack badge while viewing Widget tab or during lunch
+  useEffect(() => {
+    if (activeTab !== 'widget' && !lunchActive) return;
+    const pollAck = async () => {
+      try {
+        const res = await fetch(
+          buildCloudApiUrl(
+            `/api/companion/state?code=${encodeURIComponent(companionCode)}`,
+            autoPunchConfig.cloudServerUrl
+          )
+        );
+        if (!res.ok) return;
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          state?: CompanionStatePayload | null;
+        };
+        if (data.ok && data.state) {
+          setCompanionStatus((prev) => ({
+            ...prev,
+            eventSeq: data.state!.eventSeq,
+            lastSyncEpoch: data.state!.updatedAtEpoch,
+            lastAckEpoch: data.state!.lastCompanionAckEpoch,
+            lastDeviceLabel: data.state!.lastCompanionDeviceLabel,
+          }));
+        }
+      } catch {
+        // Ignore silent ack poll error
+      }
+    };
+    const interval = setInterval(pollAck, 15000);
+    return () => clearInterval(interval);
+  }, [activeTab, lunchActive, companionCode, autoPunchConfig.cloudServerUrl]);
+
+  const handleRegenerateCompanionCode = useCallback(() => {
+    const fresh = generateCompanionCode();
+    setCompanionCode(fresh);
+    try {
+      localStorage.setItem(STORAGE_KEYS.COMPANION_CODE, fresh);
+    } catch {}
+    lastCompanionSyncKeyRef.current = '';
+    void syncStateToCompanion(fresh, true);
+  }, [syncStateToCompanion]);
+
   return (
     <div className="min-h-screen pf-canvas flex flex-col font-sans relative transition-colors duration-200">
       {/* 8-Scene Interactive Pointer-Reactive Backdrop */}
@@ -2827,8 +3016,8 @@ export default function App() {
         interactiveMouse={activeBackdropInteractive}
       />
 
-      {/* Sleek 3-Zone Top Bar */}
-      <header className="border-b pf-border pf-surface sticky top-0 z-30 transition-colors">
+      {/* Sleek 3-Zone Top Bar (opaque surface prevents scrolled metrics from bleeding behind header text) */}
+      <header className="border-b pf-border pf-surface-solid sticky top-0 z-30 transition-colors shadow-sm">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-3">
           {/* Left: Clean Brand Wordmark */}
           <div className="flex flex-col justify-center shrink-0 leading-none">
@@ -3285,6 +3474,10 @@ export default function App() {
               overlaySnapshot={overlaySnapshot}
               overlayConfig={overlayReminderConfig}
               hourlyRemainingSeconds={overlayEval.hourlyRemainingSeconds}
+              companionCode={companionCode}
+              companionStatus={companionStatus}
+              onRegenerateCompanionCode={handleRegenerateCompanionCode}
+              onSyncCompanionNow={() => syncStateToCompanion(undefined, true)}
               onUpdateOverlayConfig={handleUpdateOverlayConfig}
               onTriggerHourlyBankReminderNow={handleTriggerHourlyBankReminderNow}
               onTogglePinWidget={handleTogglePinWidget}

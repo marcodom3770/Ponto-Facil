@@ -96,8 +96,8 @@ test('encryptWebPushPayload produces valid RFC 8291 aes128gcm packet decryptable
   assert.equal(decrypted.subarray(0, decrypted.length - 1).toString('utf8'), msg);
 });
 
-test('buildAndroidNativeWrapperZip creates valid PKZIP archive containing MainActivity.kt and AndroidManifest.xml', () => {
-  const zipBuf = buildAndroidNativeWrapperZip('https://meu-app.example.com');
+test('buildAndroidNativeWrapperZip creates valid PKZIP archive containing pure Companion app and Home Widget without WebView', () => {
+  const zipBuf = buildAndroidNativeWrapperZip('https://meu-app.example.com', 'PF-778899');
   // PKZIP local file header signature PK\x03\x04
   assert.equal(zipBuf.readUInt32LE(0), 0x04034b50);
   // End of Central Directory signature PK\x05\x06 at end
@@ -105,7 +105,15 @@ test('buildAndroidNativeWrapperZip creates valid PKZIP archive containing MainAc
   const asLatin1 = zipBuf.toString('latin1');
   assert.ok(asLatin1.includes('AndroidManifest.xml'));
   assert.ok(asLatin1.includes('MainActivity.kt'));
+  assert.ok(asLatin1.includes('CompanionPrefs.kt'));
+  assert.ok(asLatin1.includes('CompanionSyncService.kt'));
+  assert.ok(asLatin1.includes('OverlayStatusService.kt'));
   assert.ok(asLatin1.includes('LunchAlarmReceiver.kt'));
+  assert.ok(asLatin1.includes('PontoWidgetProvider.kt'));
+  assert.ok(asLatin1.includes('ponto_widget_info.xml'));
+  assert.ok(asLatin1.includes('ponto_widget.xml'));
   assert.ok(asLatin1.includes('gradle.properties'));
   assert.ok(asLatin1.includes('.github/workflows/build-apk.yml'));
+  // Note: deflate-compressed contents are tested on uncompressed/stored metadata or via zlib in companion test
+  assert.equal(asLatin1.includes('android.webkit.WebView'), false);
 });
