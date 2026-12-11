@@ -9,6 +9,7 @@ import {
   isCompanionHandlingNotifications,
   mergeCompanionState,
   normalizeCompanionCode,
+  parseStoredCredentialsJson,
   rolloverCompanionStateForNewDay,
   sanitizeWebAppUrl,
   shouldStayInCompanionStandby,
@@ -317,7 +318,7 @@ test('buildAndroidNativeWrapperZip generates pure-native Kotlin Companion with s
   }
 
   const allText = Array.from(files.values()).join('\n');
-  assert.ok(files.size >= 15);
+  assert.ok(files.size >= 16);
   assert.ok(allText.includes('PF-777888'));
   assert.ok(allText.includes('CompanionBackdropView'));
   assert.ok(allText.includes('ACTION_DISMISS_LUNCH'));
@@ -326,6 +327,41 @@ test('buildAndroidNativeWrapperZip generates pure-native Kotlin Companion with s
   assert.ok(allText.includes('color_rain'));
   assert.equal(allText.includes('android.webkit.WebView'), false);
   assert.equal(allText.includes('@drawable/widget_bg'), false);
+
+  // Verify reliability, shift-end notification dismissal, ultra-compact simplified overlay, and browser tab reuse fixes
+  const manifest = files.get('PontoFacilAndroid/app/src/main/AndroidManifest.xml') || '';
+  assert.ok(manifest.includes('android.permission.ACCESS_NETWORK_STATE'));
+  assert.ok(manifest.includes('android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE'));
+  assert.ok(manifest.includes('.SyncWatchdogReceiver'));
+
+  const watchdog = files.get('PontoFacilAndroid/app/src/main/java/com/pontofacil/pernambucanas/SyncWatchdogReceiver.kt') || '';
+  assert.ok(watchdog.includes('class SyncWatchdogReceiver'));
+  assert.ok(watchdog.includes('checkNowAsync'));
+
+  const prefs = files.get('PontoFacilAndroid/app/src/main/java/com/pontofacil/pernambucanas/CompanionPrefs.kt') || '';
+  assert.ok(prefs.includes('shiftEndedToday'));
+  assert.ok(prefs.includes('fun isShiftEnded'));
+  assert.ok(prefs.includes('fun shouldKeepActiveForeground'));
+  assert.ok(prefs.includes('com.android.browser.application_id'));
+
+  const syncService = files.get('PontoFacilAndroid/app/src/main/java/com/pontofacil/pernambucanas/CompanionSyncService.kt') || '';
+  assert.ok(syncService.includes('STOP_FOREGROUND_REMOVE'));
+  assert.ok(syncService.includes('stopForegroundAndIdle'));
+
+  const overlayService = files.get('PontoFacilAndroid/app/src/main/java/com/pontofacil/pernambucanas/OverlayStatusService.kt') || '';
+  assert.ok(overlayService.includes('headerRow?.visibility = View.GONE'));
+  assert.ok(overlayService.includes('punchWebBtn?.visibility = View.GONE'));
 });
 
+test('parseStoredCredentialsJson synchronously hydrates valid saved credentials and rejects incomplete/malformed payloads', () => {
+  assert.deepEqual(parseStoredCredentialsJson('{"usuario":" 12345678900 ","senha":"secret123"}'), {
+    usuario: '12345678900',
+    senha: 'secret123',
+  });
+  assert.equal(parseStoredCredentialsJson(null), null);
+  assert.equal(parseStoredCredentialsJson(''), null);
+  assert.equal(parseStoredCredentialsJson('{"usuario":"123","senha":""}'), null);
+  assert.equal(parseStoredCredentialsJson('{"usuario":"   ","senha":"abc"}'), null);
+  assert.equal(parseStoredCredentialsJson('{invalid-json'), null);
+});
 

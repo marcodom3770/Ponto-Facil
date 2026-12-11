@@ -1656,6 +1656,58 @@ async function startServer() {
     });
   });
 
+  // ── PORTAL CREDENTIAL VAULT COOKIE (ENCRYPTED BACKUP ACROSS LINK OPENS) ─
+  app.post('/api/portal/save-vault', (req, res) => {
+    const usuario = String(req.body?.usuario || '').trim().slice(0, 120);
+    const senha = String(req.body?.senha || '').slice(0, 120);
+    if (!usuario || !senha) {
+      return res.status(400).json({ ok: false, error: 'Credenciais ausentes.' });
+    }
+    const encrypted = encryptCredentialField(
+      JSON.stringify({ usuario, senha }),
+      autoPunchCryptoKey
+    );
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    res.setHeader('Cache-Control', 'no-store');
+    res.append(
+      'Set-Cookie',
+      `pf_creds_vault=${encodeURIComponent(encrypted)}; Path=/; HttpOnly; Max-Age=31536000; ${
+        isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax'
+      }`
+    );
+    return res.json({ ok: true });
+  });
+
+  app.get('/api/portal/restore-vault', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const cookies = parseCookiesFromHeader(req.headers.cookie);
+    const rawVault = cookies.pf_creds_vault;
+    if (!rawVault) {
+      return res.json({ ok: false });
+    }
+    try {
+      const decrypted = decryptCredentialField(rawVault, autoPunchCryptoKey);
+      const parsed = JSON.parse(decrypted) as { usuario?: string; senha?: string };
+      if (parsed?.usuario && parsed?.senha) {
+        return res.json({
+          ok: true,
+          usuario: String(parsed.usuario),
+          senha: String(parsed.senha),
+        });
+      }
+    } catch {
+      // Invalid or expired vault cookie — clear cleanly
+    }
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    res.append(
+      'Set-Cookie',
+      `pf_creds_vault=; Path=/; HttpOnly; Max-Age=0; ${
+        isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax'
+      }`
+    );
+    return res.json({ ok: false });
+  });
+
   // ── PORTAL INTERACTIVE SESSION INIT ──────────────────────────────────────
   app.post('/api/portal/start-session', (req, res) => {
     const usuario = String(req.body?.usuario || '').trim();

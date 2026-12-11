@@ -163,6 +163,7 @@ import {
   generateCompanionCode,
   isCompanionHandlingNotifications,
   normalizeCompanionCode,
+  parseStoredCredentialsJson,
 } from './utils/companion-bridge';
 
 const STORAGE_KEYS = {
@@ -172,6 +173,28 @@ const STORAGE_KEYS = {
   CONFIG: 'ponto_pernambucanas_config_v1',
   COMPANION_CODE: 'ponto_pernambucanas_companion_code_v1',
 };
+
+function readLocalStoredCreds(): { usuario: string; senha: string } | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    return parseStoredCredentialsJson(localStorage.getItem(STORAGE_KEYS.CREDS));
+  } catch {
+    return null;
+  }
+}
+
+async function savePortalCredsToVaultCookie(creds: { usuario: string; senha: string }) {
+  if (!creds.usuario || !creds.senha) return;
+  try {
+    await fetch('/api/portal/save-vault', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(creds),
+    });
+  } catch {
+    // Non-fatal on offline / static hosts
+  }
+}
 
 const PORTAL_URL =
   'https://pernambucanas.lgcloud.com.br/autenticacao/produtos/SAAA/principal2.aspx?c=pernambucanas';
@@ -192,12 +215,21 @@ export default function App() {
   const currentTime = formatTime(currentDate);
   const currentDateStr = formatDateBrazilian(currentDate);
 
-  // Credentials State
-  const [usuario, setUsuario] = useState('');
-  const [senha, setSenha] = useState('');
-  const [isConfigured, setIsConfigured] = useState(false);
+  // Credentials State (hydrated synchronously to avoid stale closures on ?action=bater_ponto links)
+  const initialStoredCreds = useMemo(() => readLocalStoredCreds(), []);
+  const [usuario, setUsuario] = useState(() => initialStoredCreds?.usuario || '');
+  const [senha, setSenha] = useState(() => initialStoredCreds?.senha || '');
+  const [isConfigured, setIsConfigured] = useState(() => Boolean(initialStoredCreds));
   const [showFirstSetupModal, setShowFirstSetupModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const credentialsRef = useRef<{ usuario: string; senha: string }>({
+    usuario: initialStoredCreds?.usuario || '',
+    senha: initialStoredCreds?.senha || '',
+  });
+  credentialsRef.current = { usuario, senha };
+  const vaultRestorePromiseRef = useRef<Promise<{ usuario: string; senha: string } | null> | null>(
+    null
+  );
 
   // Theme & Visual Studio State
   const [themeColor, setThemeColor] = useState<ThemeColor>('yellow');
@@ -411,21 +443,46 @@ export default function App() {
     setTimeout(() => setAppToast((prev) => (prev === msg ? null : prev)), 4000);
   }, []);
 
-  // Load persistent state on mount
+  // Load persistent state on mount (with encrypted cookie vault fallback if localStorage is missing)
   useEffect(() => {
     try {
-      const storedCreds = localStorage.getItem(STORAGE_KEYS.CREDS);
-      if (storedCreds) {
-        const parsed = JSON.parse(storedCreds);
-        if (parsed.usuario && parsed.senha) {
-          setUsuario(parsed.usuario);
-          setSenha(parsed.senha);
-          setIsConfigured(true);
-        } else {
-          setShowFirstSetupModal(true);
-        }
+      const localCreds = readLocalStoredCreds();
+      if (localCreds) {
+        setUsuario(localCreds.usuario);
+        setSenha(localCreds.senha);
+        credentialsRef.current = localCreds;
+        setIsConfigured(true);
+        setShowFirstSetupModal(false);
+        void savePortalCredsToVaultCookie(localCreds);
       } else {
-        setShowFirstSetupModal(true);
+        const restorePromise = (async () => {
+          try {
+            const res = await fetch('/api/portal/restore-vault', { cache: 'no-store' });
+            const contentType = res.headers.get('content-type') || '';
+            if (res.ok && contentType.includes('application/json')) {
+              const data = (await res.json()) as {
+                ok?: boolean;
+                usuario?: string;
+                senha?: string;
+              };
+              if (data.ok && data.usuario && data.senha) {
+                const restored = { usuario: data.usuario.trim(), senha: data.senha };
+                localStorage.setItem(STORAGE_KEYS.CREDS, JSON.stringify(restored));
+                credentialsRef.current = restored;
+                setUsuario(restored.usuario);
+                setSenha(restored.senha);
+                setIsConfigured(true);
+                setShowFirstSetupModal(false);
+                return restored;
+              }
+            }
+          } catch {
+            // Ignore offline / static host restore errors
+          }
+          setShowFirstSetupModal(true);
+          return null;
+        })();
+        vaultRestorePromiseRef.current = restorePromise;
       }
 
       const storedConfig = localStorage.getItem(STORAGE_KEYS.CONFIG);
@@ -1264,8 +1321,11 @@ export default function App() {
   const handleSaveCredentials = (credentials: { usuario: string; senha: string }) => {
     setUsuario(credentials.usuario);
     setSenha(credentials.senha);
+    credentialsRef.current = credentials;
     setIsConfigured(true);
+    setShowFirstSetupModal(false);
     localStorage.setItem(STORAGE_KEYS.CREDS, JSON.stringify(credentials));
+    void savePortalCredsToVaultCookie(credentials);
   };
 
   const handleUpdateVisual = useCallback(
@@ -1332,10 +1392,10 @@ export default function App() {
 
     localStorage.setItem('pontofacil_human_mode', String(settings.humanMode));
     localStorage.setItem('pontofacil_auto_visibility', settings.autoVisibility);
-    localStorage.setItem(
-      STORAGE_KEYS.CREDS,
-      JSON.stringify({ usuario: settings.usuario, senha: settings.senha })
-    );
+    const savedCreds = { usuario: settings.usuario, senha: settings.senha };
+    credentialsRef.current = savedCreds;
+    localStorage.setItem(STORAGE_KEYS.CREDS, JSON.stringify(savedCreds));
+    void savePortalCredsToVaultCookie(savedCreds);
     persistConfigPatch({
       lunchDurationMinutes: settings.lunchDurationMinutes,
       useSimulation: settings.useSimulation,
@@ -2002,7 +2062,20 @@ export default function App() {
 
   const handleInitiatePunch = useCallback(
     async (modeOverride?: 'real' | 'simulado' | 'teste_conexao_portal') => {
-      if (!usuario || !senha) {
+      let activeUser = usuario || credentialsRef.current.usuario;
+      let activePass = senha || credentialsRef.current.senha;
+      if (!activeUser || !activePass) {
+        const storedNow = readLocalStoredCreds();
+        if (storedNow) {
+          activeUser = storedNow.usuario;
+          activePass = storedNow.senha;
+          credentialsRef.current = storedNow;
+          setUsuario(storedNow.usuario);
+          setSenha(storedNow.senha);
+          setIsConfigured(true);
+        }
+      }
+      if (!activeUser || !activePass) {
         setShowFirstSetupModal(true);
         return;
       }
@@ -2035,6 +2108,9 @@ export default function App() {
     },
     [usuario, senha, useSimulation, humanMode, handleConfirmPunchFromX]
   );
+
+  const handleInitiatePunchRef = useRef(handleInitiatePunch);
+  handleInitiatePunchRef.current = handleInitiatePunch;
 
   const executeBackgroundOrInteractivePunch = useCallback(
     async (params: {
@@ -2440,25 +2516,51 @@ export default function App() {
     setShowPortalInteractive(true);
   };
 
-  // SW registration & actions
+  // Deep link action (?action=bater_ponto) runs once on mount using latest credentialsRef / vault restore
+  const deepLinkHandledRef = useRef(false);
+  useEffect(() => {
+    if (deepLinkHandledRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('action') !== 'bater_ponto') return;
+
+    deepLinkHandledRef.current = true;
+    const fromSource = params.get('from') || '';
+    window.history.replaceState({}, document.title, window.location.pathname);
+    if (fromSource.startsWith('lunch')) {
+      showTimedToast('⏰ App Companion solicitou o registro do retorno do almoço!');
+    }
+
+    let cancelled = false;
+    const triggerPunchSafely = async () => {
+      if (!credentialsRef.current.usuario || !credentialsRef.current.senha) {
+        if (vaultRestorePromiseRef.current) {
+          await vaultRestorePromiseRef.current;
+        }
+      }
+      if (!cancelled) {
+        void handleInitiatePunchRef.current();
+      }
+    };
+
+    const timer = setTimeout(() => {
+      void triggerPunchSafely();
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [showTimedToast]);
+
+  // SW registration & messages
   useEffect(() => {
     registerServiceWorker();
     setNotificationPermission(getMobileNotificationStatus());
 
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('action') === 'bater_ponto') {
-      const fromSource = params.get('from') || '';
-      window.history.replaceState({}, document.title, window.location.pathname);
-      if (fromSource.startsWith('lunch')) {
-        showTimedToast('⏰ App Companion solicitou o registro do retorno do almoço!');
-      }
-      setTimeout(() => handleInitiatePunch(), 600);
-    }
-
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       const handleSwMessage = (event: MessageEvent) => {
         if (event.data?.action === 'bater_ponto') {
-          handleInitiatePunch();
+          void handleInitiatePunchRef.current();
         } else if (event.data?.action === 'abrir_widget') {
           setActiveTab('widget');
         } else if (event.data?.type === 'LUNCH_ALARM_FIRED') {
@@ -2483,7 +2585,6 @@ export default function App() {
       };
     }
   }, [
-    handleInitiatePunch,
     alarmSoundId,
     autoPunchConfig.autoLunchReturnEnabled,
     pullCloudExecutionStatus,
@@ -3790,7 +3891,7 @@ export default function App() {
           data-testid="floating-mini-widget"
           className={`fixed z-40 pf-surface-solid border pf-border-accent-solid pf-card-radius shadow-2xl transition-all ${
             overlayReminderConfig.overlayMode === 'simplified'
-              ? 'w-64 p-3 space-y-2'
+              ? 'px-2.5 py-1.5 flex items-center gap-2'
               : 'w-80 max-w-[calc(100vw-2rem)] p-3.5 space-y-2.5'
           } ${
             lunchActive
@@ -3798,29 +3899,30 @@ export default function App() {
               : 'bottom-4 right-4'
           }`}
         >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[10px] font-extrabold uppercase tracking-wider pf-text-accent truncate">
-              {lunchActive
-                ? 'Almoço Ativo'
-                : overlaySnapshot.hasFirstPunchToday
-                  ? `Sobreposto · Hoje (${miniWidgetPayload.punchCount})`
-                  : 'Standby · Aguardando'}
-            </span>
-            <div className="flex items-center gap-1.5 shrink-0">
+          {overlayReminderConfig.overlayMode === 'simplified' ? (
+            <>
+              <span
+                onClick={() => handleInitiatePunch('real')}
+                title="Toque para bater ponto"
+                className="font-mono text-lg font-black tabular-nums pf-text-accent cursor-pointer leading-none"
+              >
+                {lunchActive
+                  ? formatCountdown(remainingSeconds)
+                  : privacyMode
+                    ? '••:••:••'
+                    : currentTime}
+              </span>
               <button
                 type="button"
                 data-testid="floating-widget-mode-toggle"
                 onClick={() =>
                   handleUpdateOverlayConfig({
-                    overlayMode:
-                      overlayReminderConfig.overlayMode === 'simplified'
-                        ? 'detailed'
-                        : 'simplified',
+                    overlayMode: 'detailed',
                   })
                 }
-                className="px-2 py-0.5 rounded-md pf-surface-muted border pf-border text-[10px] font-bold pf-text-accent cursor-pointer hover:opacity-90"
+                className="px-1.5 py-0.5 rounded pf-surface-muted border pf-border text-[9px] font-bold pf-text-accent cursor-pointer hover:opacity-90"
               >
-                {overlayReminderConfig.overlayMode === 'simplified' ? 'Detalhar' : 'Simples'}
+                Detalhar
               </button>
               <button
                 type="button"
@@ -3828,40 +3930,42 @@ export default function App() {
                 className="pf-text-muted hover:opacity-80 cursor-pointer"
                 aria-label="Fechar mini-widget"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-3 h-3" />
               </button>
-            </div>
-          </div>
-
-          {overlayReminderConfig.overlayMode === 'simplified' ? (
-            <>
-              <div className="flex items-baseline justify-between gap-2">
-                <span className="font-mono text-2xl font-black tabular-nums pf-text-accent">
-                  {lunchActive
-                    ? formatCountdown(remainingSeconds)
-                    : privacyMode
-                      ? '••:••:••'
-                      : currentTime}
-                </span>
-                <span className="text-[11px] font-mono font-bold pf-text-secondary whitespace-nowrap">
-                  {overlaySnapshot.remainingWorkFormatted.replace(' (após retorno)', '')}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2 pt-0.5">
-                <span className="text-[10px] pf-text-muted truncate">
-                  Banco: <strong>{overlaySnapshot.liveBankFormatted}</strong>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleInitiatePunch('real')}
-                  className="px-2.5 py-1 pf-btn-accent pf-control-radius text-[11px] font-extrabold cursor-pointer shrink-0"
-                >
-                  Bater Agora
-                </button>
-              </div>
             </>
           ) : (
             <>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider pf-text-accent truncate">
+                  {lunchActive
+                    ? 'Almoço Ativo'
+                    : overlaySnapshot.hasFirstPunchToday
+                      ? `Sobreposto · Hoje (${miniWidgetPayload.punchCount})`
+                      : 'Standby · Aguardando'}
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="floating-widget-mode-toggle"
+                    onClick={() =>
+                      handleUpdateOverlayConfig({
+                        overlayMode: 'simplified',
+                      })
+                    }
+                    className="px-2 py-0.5 rounded-md pf-surface-muted border pf-border text-[10px] font-bold pf-text-accent cursor-pointer hover:opacity-90"
+                  >
+                    Simples
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowFloatingMiniWidget(false)}
+                    className="pf-text-muted hover:opacity-80 cursor-pointer"
+                    aria-label="Fechar mini-widget"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
               <div className="flex items-baseline justify-between">
                 <span className="font-mono text-2xl font-black tabular-nums pf-text-accent">
                   {lunchActive

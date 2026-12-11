@@ -142,8 +142,8 @@ android {
         applicationId = "com.pontofacil.pernambucanas"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "5.0-companion"
+        versionCode = 6
+        versionName = "6.0-companion"
     }
 
     buildTypes {
@@ -170,6 +170,7 @@ dependencies {
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
@@ -214,12 +215,24 @@ dependencies {
         <service
             android:name=".CompanionSyncService"
             android:exported="false"
-            android:foregroundServiceType="specialUse" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Real-time workday status notification and lunch alert sync with PontoFacil web app" />
+        </service>
 
         <service
             android:name=".OverlayStatusService"
             android:exported="false"
-            android:foregroundServiceType="specialUse" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Floating lunch countdown overlay requested by PontoFacil web app" />
+        </service>
+
+        <receiver
+            android:name=".SyncWatchdogReceiver"
+            android:exported="false" />
 
         <receiver
             android:name=".LunchAlarmReceiver"
@@ -285,6 +298,7 @@ data class CompanionSnapshot(
     val code: String,
     val webAppUrl: String,
     val hasFirstPunchToday: Boolean,
+    val shiftEndedToday: Boolean,
     val lunchActive: Boolean,
     val lunchStartEpoch: Long,
     val lunchTargetEpoch: Long,
@@ -455,6 +469,7 @@ object CompanionPrefs {
                 .trimEnd('/')
                 .ifBlank { current.webAppUrl },
             hasFirstPunchToday = json.optBoolean("hasFirstPunchToday", false),
+            shiftEndedToday = json.optBoolean("shiftEndedToday", false),
             lunchActive = json.optBoolean("lunchActive", false),
             lunchStartEpoch = if (json.isNull("lunchStartEpoch")) 0L else json.optLong("lunchStartEpoch", 0L),
             lunchTargetEpoch = if (json.isNull("lunchTargetEpoch")) 0L else json.optLong("lunchTargetEpoch", 0L),
@@ -488,6 +503,7 @@ object CompanionPrefs {
             .putString("code", snap.code)
             .putString("webAppUrl", snap.webAppUrl)
             .putBoolean("hasFirstPunchToday", snap.hasFirstPunchToday)
+            .putBoolean("shiftEndedToday", snap.shiftEndedToday)
             .putBoolean("lunchActive", snap.lunchActive)
             .putLong("lunchStartEpoch", snap.lunchStartEpoch)
             .putLong("lunchTargetEpoch", snap.lunchTargetEpoch)
@@ -553,6 +569,7 @@ object CompanionPrefs {
             code = p.getString("code", DEFAULT_PAIR_CODE) ?: DEFAULT_PAIR_CODE,
             webAppUrl = p.getString("webAppUrl", DEFAULT_WEB_URL) ?: DEFAULT_WEB_URL,
             hasFirstPunchToday = p.getBoolean("hasFirstPunchToday", false),
+            shiftEndedToday = p.getBoolean("shiftEndedToday", false),
             lunchActive = p.getBoolean("lunchActive", false),
             lunchStartEpoch = p.getLong("lunchStartEpoch", 0L),
             lunchTargetEpoch = p.getLong("lunchTargetEpoch", 0L),
@@ -583,9 +600,18 @@ object CompanionPrefs {
         )
     }
 
+    fun isShiftEnded(snap: CompanionSnapshot): Boolean {
+        return snap.shiftEndedToday ||
+            (snap.hasFirstPunchToday && !snap.shiftActiveNow && !snap.lunchActive && snap.lastPunchType == "saida")
+    }
+
+    fun shouldKeepActiveForeground(snap: CompanionSnapshot): Boolean {
+        return snap.hasFirstPunchToday && !isShiftEnded(snap)
+    }
+
     fun computeLiveRemainingMinutes(snap: CompanionSnapshot, nowMs: Long = System.currentTimeMillis()): Int {
         if (!snap.hasFirstPunchToday) return snap.expectedMinutes
-        if (snap.workloadReached) return 0
+        if (snap.workloadReached || isShiftEnded(snap)) return 0
         if (!snap.shiftActiveNow || snap.lunchActive || snap.lastSyncEpoch <= 0L) {
             return snap.remainingWorkMinutes.coerceAtLeast(0)
         }
@@ -598,7 +624,8 @@ object CompanionPrefs {
         val baseUrl = snap.webAppUrl.trim().trimEnd('/').ifBlank { DEFAULT_WEB_URL }
         val url = "$baseUrl/?action=bater_ponto&from=$fromSource&code=\${Uri.encode(snap.code)}"
         return Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra("com.android.browser.application_id", ctx.packageName)
         }
     }
 
@@ -969,14 +996,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCompanionSyncService(forceSync: Boolean = false) {
-        val svc = Intent(this, CompanionSyncService::class.java).apply {
-            action = if (forceSync) CompanionSyncService.ACTION_FORCE_SYNC else CompanionSyncService.ACTION_START
+        val snap = CompanionPrefs.load(this)
+        if (CompanionPrefs.shouldKeepActiveForeground(snap)) {
+            val svc = Intent(this, CompanionSyncService::class.java).apply {
+                action = if (forceSync) CompanionSyncService.ACTION_FORCE_SYNC else CompanionSyncService.ACTION_START
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svc)
+            } else {
+                startService(svc)
+            }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(svc)
-        } else {
-            startService(svc)
-        }
+        SyncWatchdogReceiver.checkNowAsync(this)
     }
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
@@ -1344,19 +1375,21 @@ class MainActivity : AppCompatActivity() {
         urlInput.background = inputBg
         urlInput.setTextColor(textMain)
 
+        val isActiveShift = CompanionPrefs.shouldKeepActiveForeground(snap)
+        val isShiftDone = CompanionPrefs.isShiftEnded(snap)
         standbyBadgeTv.background = GradientDrawable().apply {
             setColor(
-                if (snap.hasFirstPunchToday) Color.parseColor("#2210B981")
+                if (isActiveShift) Color.parseColor("#2210B981")
                 else CompanionPrefs.withAlpha(accent, 0.16f)
             )
             cornerRadius = radiusPx(t.radiusStyle, control = true)
-            setStroke(dp(1), if (snap.hasFirstPunchToday) Color.parseColor("#10B981") else accent)
+            setStroke(dp(1), if (isActiveShift) Color.parseColor("#10B981") else accent)
         }
-        standbyBadgeTv.setTextColor(if (snap.hasFirstPunchToday) Color.parseColor("#34D399") else accent)
-        standbyBadgeTv.text = if (snap.hasFirstPunchToday) {
-            "● MONITORAMENTO ATIVO · 1ª marcação confirmada"
-        } else {
-            "○ MODO ESPERA · Aguardando 1ª marcação do dia"
+        standbyBadgeTv.setTextColor(if (isActiveShift) Color.parseColor("#34D399") else accent)
+        standbyBadgeTv.text = when {
+            isActiveShift -> "● MONITORAMENTO ATIVO · 1ª marcação confirmada"
+            isShiftDone -> "✓ JORNADA ENCERRADA · Notificação liberada"
+            else -> "○ MODO ESPERA · Aguardando 1ª marcação do dia"
         }
 
         linkBadgeTv.setTextColor(textSec)
@@ -1505,10 +1538,14 @@ class MainActivity : AppCompatActivity() {
 
 import android.app.AlarmManager
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -1531,8 +1568,11 @@ class CompanionSyncService : Service() {
     companion object {
         const val ACTION_START = "com.pontofacil.pernambucanas.COMPANION_START"
         const val ACTION_FORCE_SYNC = "com.pontofacil.pernambucanas.COMPANION_FORCE_SYNC"
+        const val ACTION_WATCHDOG_PING = "com.pontofacil.pernambucanas.COMPANION_WATCHDOG_PING"
         const val BROADCAST_STATE_UPDATED = "com.pontofacil.pernambucanas.STATE_UPDATED"
         const val FG_NOTIF_ID = 3100
+        const val WATCHDOG_ACTIVE_MS = 8 * 60_000L
+        const val WATCHDOG_IDLE_MS = 10 * 60_000L
     }
 
     private val running = AtomicBoolean(false)
@@ -1541,11 +1581,25 @@ class CompanionSyncService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var sseLoopStarted = false
     private var lastNotifiedPunchStamp = ""
+    private var networkCallbackRegistered = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (running.get()) {
+                executor.execute { fetchStateOnce() }
+            }
+        }
+    }
 
     private val liveStatusTick = object : Runnable {
         override fun run() {
             if (running.get()) {
-                refreshForegroundNotification(CompanionPrefs.load(this@CompanionSyncService))
+                val snap = CompanionPrefs.load(this@CompanionSyncService)
+                if (!CompanionPrefs.shouldKeepActiveForeground(snap)) {
+                    stopForegroundAndIdle(snap)
+                    return
+                }
+                ensureNotificationStillVisible(snap)
                 mainHandler.postDelayed(this, 60_000L)
             }
         }
@@ -1556,28 +1610,130 @@ class CompanionSyncService : Service() {
     override fun onCreate() {
         super.onCreate()
         running.set(true)
+        registerNetworkWatcher()
+    }
+
+    private fun registerNetworkWatcher() {
+        if (networkCallbackRegistered) return
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(networkCallback)
+                networkCallbackRegistered = true
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun unregisterNetworkWatcher() {
+        if (!networkCallbackRegistered) return
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.unregisterNetworkCallback(networkCallback)
+        } catch (_: Throwable) {}
+        networkCallbackRegistered = false
+    }
+
+    private fun startForegroundTyped(notif: Notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(FG_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(FG_NOTIF_ID, notif)
+            }
+        } catch (_: Exception) {
+            try {
+                startForeground(FG_NOTIF_ID, notif)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun removeForegroundNotificationCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Exception) {}
+        try {
+            NotificationManagerCompat.from(this).cancel(FG_NOTIF_ID)
+        } catch (_: Exception) {}
+    }
+
+    private fun stopForegroundAndIdle(snap: CompanionSnapshot) {
+        running.set(false)
+        mainHandler.removeCallbacks(liveStatusTick)
+        cancelExactLunchAlarm()
+        cancelStatusAlarm(4010)
+        cancelStatusAlarm(4020)
+        if (OverlayStatusService.isShowing && !OverlayStatusService.isManualPreview) {
+            try {
+                startService(Intent(this, OverlayStatusService::class.java).apply {
+                    action = OverlayStatusService.ACTION_DISMISS_LUNCH
+                })
+            } catch (_: Exception) {}
+        }
+        removeForegroundNotificationCompat()
+        SyncWatchdogReceiver.scheduleNext(this, WATCHDOG_IDLE_MS)
+        stopSelf()
+    }
+
+    private fun ensureNotificationStillVisible(snap: CompanionSnapshot) {
+        val notif = buildForegroundNotification(snap)
+        var missing = false
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            missing = nm.activeNotifications.none { it.id == FG_NOTIF_ID }
+        } catch (_: Exception) {}
+        if (missing) {
+            startForegroundTyped(notif)
+        } else {
+            refreshForegroundNotification(snap)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val snap = CompanionPrefs.load(this)
-        startForeground(FG_NOTIF_ID, buildForegroundNotification(snap))
+        if (!CompanionPrefs.shouldKeepActiveForeground(snap)) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundTyped(buildForegroundNotification(snap))
+            }
+            stopForegroundAndIdle(snap)
+            return START_NOT_STICKY
+        }
+
+        running.set(true)
+        startForegroundTyped(buildForegroundNotification(snap))
+        SyncWatchdogReceiver.scheduleNext(this, WATCHDOG_ACTIVE_MS)
 
         if (!sseLoopStarted) {
             sseLoopStarted = true
             startSseLoop()
             startFallbackPollLoop()
+            mainHandler.removeCallbacks(liveStatusTick)
             mainHandler.postDelayed(liveStatusTick, 60_000L)
         }
 
-        if (intent?.action == ACTION_FORCE_SYNC) {
+        if (intent?.action == ACTION_FORCE_SYNC || intent?.action == ACTION_WATCHDOG_PING) {
             executor.execute { fetchStateOnce() }
         }
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        val snap = CompanionPrefs.load(this)
+        if (CompanionPrefs.shouldKeepActiveForeground(snap)) {
+            SyncWatchdogReceiver.scheduleNext(this, 3_000L)
+        } else {
+            SyncWatchdogReceiver.scheduleNext(this, WATCHDOG_IDLE_MS)
+        }
+    }
+
     private fun buildForegroundNotification(snap: CompanionSnapshot): Notification {
         val accent = CompanionPrefs.parseColorSafe(snap.theme.accentHex, "#FACC15")
-        if (!snap.hasFirstPunchToday) {
+        if (!CompanionPrefs.shouldKeepActiveForeground(snap)) {
             val openMain = PendingIntent.getActivity(
                 this,
                 3100,
@@ -1587,10 +1743,10 @@ class CompanionSyncService : Service() {
             return NotificationCompat.Builder(this, "pontofacil_standby")
                 .setSmallIcon(android.R.drawable.ic_menu_recent_history)
                 .setColor(accent)
-                .setContentTitle("PontoFácil em espera · \${snap.code}")
-                .setContentText("Aguardando a 1ª marcação do dia no App Web")
-                .setOngoing(true)
+                .setContentTitle("PontoFácil · Sincronizando")
+                .setContentText("Verificando estado da jornada")
                 .setSilent(true)
+                .setOnlyAlertOnce(true)
                 .setPriority(NotificationCompat.PRIORITY_MIN)
                 .setContentIntent(openMain)
                 .build()
@@ -1621,12 +1777,21 @@ class CompanionSyncService : Service() {
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setOngoing(true)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
             .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openWebPending)
             .build()
     }
 
     private fun refreshForegroundNotification(snap: CompanionSnapshot) {
+        if (!CompanionPrefs.shouldKeepActiveForeground(snap)) {
+            removeForegroundNotificationCompat()
+            return
+        }
         try {
             NotificationManagerCompat.from(this).notify(FG_NOTIF_ID, buildForegroundNotification(snap))
         } catch (_: SecurityException) {}
@@ -1635,11 +1800,12 @@ class CompanionSyncService : Service() {
     private fun startSseLoop() {
         Thread {
             while (running.get()) {
+                var conn: HttpURLConnection? = null
                 try {
                     val snap = CompanionPrefs.load(this)
                     val base = snap.webAppUrl.trim().trimEnd('/')
                     val streamUrl = "$base/api/companion/stream?code=\${Uri.encode(snap.code)}"
-                    val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                    conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 10_000
                         readTimeout = 45_000
@@ -1659,9 +1825,14 @@ class CompanionSyncService : Service() {
                             }
                         }
                     }
-                    conn.disconnect()
-                } catch (_: Exception) {}
+                } catch (_: Throwable) {
+                } finally {
+                    try {
+                        conn?.disconnect()
+                    } catch (_: Throwable) {}
+                }
 
+                if (!running.get()) break
                 try {
                     Thread.sleep(4_000L)
                 } catch (_: InterruptedException) {
@@ -1674,18 +1845,19 @@ class CompanionSyncService : Service() {
     private fun startFallbackPollLoop() {
         pollExecutor.scheduleWithFixedDelay(
             { if (running.get()) fetchStateOnce() },
-            2,
-            25,
+            5,
+            30,
             TimeUnit.SECONDS
         )
     }
 
     private fun fetchStateOnce() {
+        var conn: HttpURLConnection? = null
         try {
             val snap = CompanionPrefs.load(this)
             val base = snap.webAppUrl.trim().trimEnd('/')
             val url = "$base/api/companion/state?code=\${Uri.encode(snap.code)}"
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 8_000
                 readTimeout = 8_000
@@ -1698,8 +1870,12 @@ class CompanionSyncService : Service() {
                     handleStatePayload(stateJson)
                 }
             }
-            conn.disconnect()
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun handleStatePayload(stateJson: JSONObject) {
@@ -1709,36 +1885,34 @@ class CompanionSyncService : Service() {
         mainHandler.post {
             PontoWidgetProvider.updateAllWidgets(this)
             sendBroadcast(Intent(BROADCAST_STATE_UPDATED).setPackage(packageName))
-            refreshForegroundNotification(snap)
-
-            if (!snap.hasFirstPunchToday) {
-                cancelExactLunchAlarm()
-                cancelStatusAlarm(4010)
-                cancelStatusAlarm(4020)
-                try {
-                    NotificationManagerCompat.from(this).apply {
-                        cancel(3205)
-                        cancel(4002)
-                        cancel(2001)
-                        cancel(2002)
-                    }
-                } catch (_: Exception) {}
-
-                if (OverlayStatusService.isShowing && !OverlayStatusService.isManualPreview) {
-                    startService(Intent(this, OverlayStatusService::class.java).apply {
-                        action = OverlayStatusService.ACTION_DISMISS_LUNCH
-                    })
-                }
-                return@post
-            }
 
             val stamp = "\${snap.lastPunchType}@\${snap.lastPunchShortTime}"
-            if (snap.lastPunchShortTime.isNotBlank() && stamp != lastNotifiedPunchStamp &&
+            if (snap.hasFirstPunchToday &&
+                snap.lastPunchShortTime.isNotBlank() &&
+                stamp != lastNotifiedPunchStamp &&
                 (prev.lastPunchShortTime != snap.lastPunchShortTime || prev.lastPunchType != snap.lastPunchType)
             ) {
                 lastNotifiedPunchStamp = stamp
                 notifyWebPunchConfirmed(snap)
             }
+
+            if (!CompanionPrefs.shouldKeepActiveForeground(snap)) {
+                if (!snap.hasFirstPunchToday) {
+                    try {
+                        NotificationManagerCompat.from(this).apply {
+                            cancel(3205)
+                            cancel(4002)
+                            cancel(2001)
+                            cancel(2002)
+                        }
+                    } catch (_: Exception) {}
+                }
+                stopForegroundAndIdle(snap)
+                return@post
+            }
+
+            ensureNotificationStillVisible(snap)
+            SyncWatchdogReceiver.scheduleNext(this, WATCHDOG_ACTIVE_MS)
 
             if (snap.lunchActive && snap.lunchTargetEpoch > 0L) {
                 scheduleExactLunchAlarm(snap.lunchTargetEpoch, snap.expectedLunchEndStr)
@@ -1931,6 +2105,7 @@ class CompanionSyncService : Service() {
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setOngoing(false)
             .setAutoCancel(true)
             .setContentIntent(openWebPending)
             .build()
@@ -1943,8 +2118,165 @@ class CompanionSyncService : Service() {
         super.onDestroy()
         running.set(false)
         mainHandler.removeCallbacks(liveStatusTick)
+        unregisterNetworkWatcher()
         executor.shutdownNow()
         pollExecutor.shutdownNow()
+    }
+}
+`;
+
+  const syncWatchdogReceiverKt = `package com.pontofacil.pernambucanas
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+class SyncWatchdogReceiver : BroadcastReceiver() {
+
+    override fun onReceive(context: Context, intent: Intent) {
+        val pending = goAsync()
+        Thread {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "PontoFacil::WatchdogWake"
+            )
+            try {
+                wakeLock.acquire(12_000L)
+                performBackgroundSync(context)
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    if (wakeLock.isHeld) wakeLock.release()
+                } catch (_: Exception) {}
+                pending.finish()
+            }
+        }.start()
+    }
+
+    companion object {
+        private const val REQUEST_CODE = 3900
+
+        fun scheduleNext(ctx: Context, delayMs: Long) {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val intent = Intent(ctx, SyncWatchdogReceiver::class.java)
+            val pending = PendingIntent.getBroadcast(
+                ctx,
+                REQUEST_CODE,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val triggerAt = System.currentTimeMillis() + delayMs.coerceAtLeast(3_000L)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
+                } else {
+                    am.set(AlarmManager.RTC_WAKEUP, triggerAt, pending)
+                }
+            } catch (_: SecurityException) {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
+            }
+        }
+
+        fun checkNowAsync(ctx: Context) {
+            val appCtx = ctx.applicationContext
+            Thread {
+                try {
+                    performBackgroundSync(appCtx)
+                } catch (_: Throwable) {}
+            }.start()
+        }
+
+        fun performBackgroundSync(ctx: Context) {
+            val prev = CompanionPrefs.load(ctx)
+            var latest = prev
+            var conn: HttpURLConnection? = null
+            try {
+                val base = prev.webAppUrl.trim().trimEnd('/')
+                val url = "$base/api/companion/state?code=\${Uri.encode(prev.code)}"
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                }
+                if (conn.responseCode in 200..299) {
+                    val body = conn.inputStream.bufferedReader().readText()
+                    val root = JSONObject(body)
+                    val stateJson = root.optJSONObject("state") ?: root
+                    if (stateJson.has("code")) {
+                        latest = CompanionPrefs.updateFromJson(ctx, stateJson)
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Throwable) {}
+            }
+
+            Handler(Looper.getMainLooper()).post {
+                PontoWidgetProvider.updateAllWidgets(ctx)
+                ctx.sendBroadcast(Intent(CompanionSyncService.BROADCAST_STATE_UPDATED).setPackage(ctx.packageName))
+            }
+
+            if (CompanionPrefs.shouldKeepActiveForeground(latest)) {
+                val svc = Intent(ctx, CompanionSyncService::class.java).apply {
+                    action = CompanionSyncService.ACTION_WATCHDOG_PING
+                }
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        ctx.startForegroundService(svc)
+                    } else {
+                        ctx.startService(svc)
+                    }
+                } catch (_: Exception) {}
+                scheduleNext(ctx, CompanionSyncService.WATCHDOG_ACTIVE_MS)
+            } else {
+                try {
+                    NotificationManagerCompat.from(ctx).cancel(CompanionSyncService.FG_NOTIF_ID)
+                } catch (_: Exception) {}
+                if (latest.hasFirstPunchToday && CompanionPrefs.isShiftEnded(latest) &&
+                    prev.lastPunchShortTime.isNotBlank() &&
+                    (prev.lastPunchShortTime != latest.lastPunchShortTime || prev.lastPunchType != latest.lastPunchType)
+                ) {
+                    val accent = CompanionPrefs.parseColorSafe(latest.theme.accentHex, "#FACC15")
+                    val openPending = PendingIntent.getActivity(
+                        ctx,
+                        3205,
+                        CompanionPrefs.buildWebPunchIntent(ctx, "punch_sync"),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    val exitNotif = NotificationCompat.Builder(ctx, "pontofacil_punch_events")
+                        .setSmallIcon(android.R.drawable.ic_menu_today)
+                        .setColor(accent)
+                        .setContentTitle("🏁 Saída registrada às \${latest.lastPunchShortTime}")
+                        .setContentText("Jornada encerrada · Trabalhado: \${latest.workedText} · Banco: \${latest.bankText}")
+                        .setPriority(NotificationCompat.PRIORITY_HIGH)
+                        .setOngoing(false)
+                        .setAutoCancel(true)
+                        .setContentIntent(openPending)
+                        .build()
+                    try {
+                        NotificationManagerCompat.from(ctx).notify(3205, exitNotif)
+                    } catch (_: SecurityException) {}
+                }
+                scheduleNext(ctx, CompanionSyncService.WATCHDOG_IDLE_MS)
+            }
+        }
     }
 }
 `;
@@ -2045,6 +2377,7 @@ class LunchAlarmReceiver : BroadcastReceiver() {
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -2058,10 +2391,12 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 
 class OverlayStatusService : Service() {
@@ -2081,6 +2416,7 @@ class OverlayStatusService : Service() {
 
     private var windowManager: WindowManager? = null
     private var overlayView: LinearLayout? = null
+    private var headerRow: LinearLayout? = null
     private var titleTv: TextView? = null
     private var modeToggleTv: TextView? = null
     private var countdownTv: TextView? = null
@@ -2115,7 +2451,10 @@ class OverlayStatusService : Service() {
             }
         }
 
-        if (!isManualPreview && (!snap.hasFirstPunchToday || !snap.lunchActive)) {
+        if (!isManualPreview && (!snap.hasFirstPunchToday || !snap.lunchActive || CompanionPrefs.isShiftEnded(snap))) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -2137,10 +2476,15 @@ class OverlayStatusService : Service() {
             .setContentText("\${snap.remainingWorkText} · Toque para abrir o App Web")
             .setOngoing(true)
             .setSilent(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(openWebPending)
             .build()
 
-        startForeground(NOTIF_ID, fgNotif)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIF_ID, fgNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, fgNotif)
+        }
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
             ensureOverlayCreated()
@@ -2165,6 +2509,15 @@ class OverlayStatusService : Service() {
         }
     }
 
+    private fun toggleOverlayMode() {
+        val cur = CompanionPrefs.load(this@OverlayStatusService)
+        val nextMode = if (cur.overlayMode == "simplified") "detailed" else "simplified"
+        CompanionPrefs.setOverlayMode(this@OverlayStatusService, nextMode)
+        CompanionPrefs.pushOverlayModeToServerAsync(this@OverlayStatusService, nextMode)
+        sendBroadcast(Intent(CompanionSyncService.BROADCAST_STATE_UPDATED).setPackage(packageName))
+        renderOverlaySnapshot()
+    }
+
     private fun ensureOverlayCreated() {
         if (overlayView != null) return
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -2174,10 +2527,11 @@ class OverlayStatusService : Service() {
             setPadding(dp(12), dp(9), dp(12), dp(9))
         }
 
-        val headerRow = LinearLayout(this).apply {
+        val hRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        headerRow = hRow
 
         titleTv = TextView(this).apply {
             textSize = 10f
@@ -2189,14 +2543,7 @@ class OverlayStatusService : Service() {
             textSize = 9.5f
             setTypeface(null, Typeface.BOLD)
             setPadding(dp(6), dp(2), dp(6), dp(2))
-            setOnClickListener {
-                val cur = CompanionPrefs.load(this@OverlayStatusService)
-                val nextMode = if (cur.overlayMode == "simplified") "detailed" else "simplified"
-                CompanionPrefs.setOverlayMode(this@OverlayStatusService, nextMode)
-                CompanionPrefs.pushOverlayModeToServerAsync(this@OverlayStatusService, nextMode)
-                sendBroadcast(Intent(CompanionSyncService.BROADCAST_STATE_UPDATED).setPackage(packageName))
-                renderOverlaySnapshot()
-            }
+            setOnClickListener { toggleOverlayMode() }
         }
 
         closeTv = TextView(this).apply {
@@ -2209,12 +2556,12 @@ class OverlayStatusService : Service() {
             }
         }
 
-        headerRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        headerRow.addView(modeToggleTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        hRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        hRow.addView(modeToggleTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             marginEnd = dp(4)
         })
-        headerRow.addView(closeTv)
-        container.addView(headerRow)
+        hRow.addView(closeTv)
+        container.addView(hRow)
 
         countdownTv = TextView(this).apply {
             textSize = 20f
@@ -2269,6 +2616,21 @@ class OverlayStatusService : Service() {
             private var touchX = 0f
             private var touchY = 0f
             private var moved = false
+            private var longPressed = false
+            private val longPressHandler = Handler(Looper.getMainLooper())
+            private val longPressRunnable = Runnable {
+                if (!moved) {
+                    longPressed = true
+                    toggleOverlayMode()
+                    Toast.makeText(
+                        this@OverlayStatusService,
+                        if (CompanionPrefs.load(this@OverlayStatusService).overlayMode == "simplified")
+                            "Sobreposição: Somente contagem"
+                        else "Sobreposição: Detalhada",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
 
             override fun onTouch(v: View?, event: MotionEvent): Boolean {
                 when (event.action) {
@@ -2278,19 +2640,25 @@ class OverlayStatusService : Service() {
                         touchX = event.rawX
                         touchY = event.rawY
                         moved = false
+                        longPressed = false
+                        longPressHandler.postDelayed(longPressRunnable, 480L)
                         return true
                     }
                     MotionEvent.ACTION_MOVE -> {
                         val dx = (event.rawX - touchX).toInt()
                         val dy = (event.rawY - touchY).toInt()
-                        if (kotlin.math.abs(dx) > 6 || kotlin.math.abs(dy) > 6) moved = true
+                        if (kotlin.math.abs(dx) > 6 || kotlin.math.abs(dy) > 6) {
+                            moved = true
+                            longPressHandler.removeCallbacks(longPressRunnable)
+                        }
                         params.x = startX + dx
                         params.y = startY + dy
                         windowManager?.updateViewLayout(container, params)
                         return true
                     }
-                    MotionEvent.ACTION_UP -> {
-                        if (!moved) {
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        longPressHandler.removeCallbacks(longPressRunnable)
+                        if (!moved && !longPressed && event.action == MotionEvent.ACTION_UP) {
                             CompanionPrefs.openWebAppToPunch(this@OverlayStatusService, "overlay_tap")
                         }
                         return true
@@ -2311,7 +2679,7 @@ class OverlayStatusService : Service() {
         val t = snap.theme
         val now = System.currentTimeMillis()
 
-        if (!isManualPreview && (!snap.hasFirstPunchToday || !snap.lunchActive)) {
+        if (!isManualPreview && (!snap.hasFirstPunchToday || !snap.lunchActive || CompanionPrefs.isShiftEnded(snap))) {
             stopSelf()
             return
         }
@@ -2328,12 +2696,63 @@ class OverlayStatusService : Service() {
 
         container.background = GradientDrawable().apply {
             setColor(CompanionPrefs.withAlpha(surface, 0.94f))
-            cornerRadius = radiusPx(t.radiusStyle)
-            setStroke(dp(2), borderColor)
+            cornerRadius = if (isSimplified) radiusPx(t.radiusStyle, control = true) else radiusPx(t.radiusStyle)
+            setStroke(if (isSimplified) dp(1) else dp(2), borderColor)
         }
 
+        if (isSimplified) {
+            // Ultra-compact mode: strictly ONLY the countdown digits, nothing else
+            headerRow?.visibility = View.GONE
+            workloadTv?.visibility = View.GONE
+            bankTv?.visibility = View.GONE
+            punchWebBtn?.visibility = View.GONE
+            container.setPadding(dp(8), dp(3), dp(8), dp(3))
+            countdownTv?.setPadding(0, 0, 0, 0)
+            countdownTv?.textSize = 14.5f
+            countdownTv?.gravity = Gravity.CENTER
+
+            if (snap.lunchActive && snap.lunchTargetEpoch > 0L) {
+                val diffSec = ((snap.lunchTargetEpoch - now) / 1000L)
+                if (diffSec > 0L) {
+                    val mins = diffSec / 60L
+                    val secs = diffSec % 60L
+                    countdownTv?.text = String.format("%02d:%02d", mins, secs)
+                    countdownTv?.setTextColor(accent)
+                } else {
+                    countdownTv?.text = "00:00"
+                    countdownTv?.setTextColor(Color.parseColor("#F87171"))
+                    if (snap.autoOpenWebOnLunchEnd &&
+                        CompanionPrefs.getLastHandledLaunchTarget(this) != snap.lunchTargetEpoch
+                    ) {
+                        CompanionPrefs.setLastHandledLaunchTarget(this, snap.lunchTargetEpoch)
+                        CompanionPrefs.openWebAppToPunch(this, "lunch_overlay_zero")
+                    }
+                }
+            } else {
+                val liveRem = CompanionPrefs.computeLiveRemainingMinutes(snap, now)
+                countdownTv?.text = if (!snap.hasFirstPunchToday) {
+                    "--:--"
+                } else if (liveRem <= 0) {
+                    "00:00"
+                } else {
+                    String.format("%02d:%02d", liveRem / 60, liveRem % 60)
+                }
+                countdownTv?.setTextColor(if (liveRem <= 0 && snap.hasFirstPunchToday) Color.parseColor("#34D399") else accent)
+            }
+            return
+        }
+
+        headerRow?.visibility = View.VISIBLE
+        workloadTv?.visibility = View.VISIBLE
+        bankTv?.visibility = View.VISIBLE
+        punchWebBtn?.visibility = View.VISIBLE
+        container.setPadding(dp(13), dp(10), dp(13), dp(10))
+        countdownTv?.setPadding(0, dp(3), 0, dp(2))
+        countdownTv?.textSize = 20f
+        countdownTv?.gravity = Gravity.START
+
         modeToggleTv?.apply {
-            text = if (isSimplified) "Detalhar" else "Simples"
+            text = "Simples"
             setTextColor(accent)
             background = GradientDrawable().apply {
                 setColor(CompanionPrefs.withAlpha(accent, 0.14f))
@@ -2349,34 +2768,22 @@ class OverlayStatusService : Service() {
         }
         punchWebBtn?.setTextColor(if (isLunchUrgent) Color.WHITE else accentFg)
 
-        if (isSimplified) {
-            container.setPadding(dp(11), dp(7), dp(11), dp(7))
-            workloadTv?.visibility = View.GONE
-            bankTv?.visibility = View.GONE
-            countdownTv?.textSize = 18f
-        } else {
-            container.setPadding(dp(13), dp(10), dp(13), dp(10))
-            workloadTv?.visibility = View.VISIBLE
-            bankTv?.visibility = View.VISIBLE
-            countdownTv?.textSize = 20f
-        }
-
         if (snap.lunchActive && snap.lunchTargetEpoch > 0L) {
             val diffSec = ((snap.lunchTargetEpoch - now) / 1000L)
             if (diffSec > 0L) {
                 val mins = diffSec / 60L
                 val secs = diffSec % 60L
-                titleTv?.text = if (isSimplified) "🍽️ ALMOÇO (\${snap.expectedLunchEndStr})" else "🍽️ ALMOÇO · VOLTA \${snap.expectedLunchEndStr}"
+                titleTv?.text = "🍽️ ALMOÇO · VOLTA \${snap.expectedLunchEndStr}"
                 titleTv?.setTextColor(accent)
                 countdownTv?.text = String.format("%02d:%02d", mins, secs)
                 countdownTv?.setTextColor(accent)
-                punchWebBtn?.text = if (isSimplified) "Voltar" else "Abrir App Web (\${snap.nextPunchLabel})"
+                punchWebBtn?.text = "Abrir App Web (\${snap.nextPunchLabel})"
             } else {
-                titleTv?.text = if (isSimplified) "⏰ HORA DE VOLTAR" else "⏰ ALMOÇO CONCLUÍDO!"
+                titleTv?.text = "⏰ ALMOÇO CONCLUÍDO!"
                 titleTv?.setTextColor(Color.parseColor("#F87171"))
                 countdownTv?.text = "00:00 · BATER"
                 countdownTv?.setTextColor(Color.parseColor("#F87171"))
-                punchWebBtn?.text = if (isSimplified) "Bater Ponto" else "BATER PONTO NO WEB"
+                punchWebBtn?.text = "BATER PONTO NO WEB"
 
                 if (snap.autoOpenWebOnLunchEnd &&
                     CompanionPrefs.getLastHandledLaunchTarget(this) != snap.lunchTargetEpoch
@@ -2387,7 +2794,7 @@ class OverlayStatusService : Service() {
             }
         } else {
             val liveRem = CompanionPrefs.computeLiveRemainingMinutes(snap, now)
-            titleTv?.text = if (isSimplified) "PONTOFÁCIL" else "PONTOFÁCIL · AO VIVO"
+            titleTv?.text = "PONTOFÁCIL · AO VIVO"
             titleTv?.setTextColor(accent)
             countdownTv?.text = if (!snap.hasFirstPunchToday) {
                 "Em espera"
@@ -2397,22 +2804,20 @@ class OverlayStatusService : Service() {
                 "Falta \${CompanionPrefs.formatDurationPt(liveRem)}"
             }
             countdownTv?.setTextColor(textMain)
-            punchWebBtn?.text = if (isSimplified) "Bater" else "Bater Ponto no Web"
+            punchWebBtn?.text = "Bater Ponto no Web"
         }
 
-        if (!isSimplified) {
-            val liveRem = CompanionPrefs.computeLiveRemainingMinutes(snap, now)
-            workloadTv?.text = if (!snap.hasFirstPunchToday) {
-                "Aguardando 1ª marcação do dia"
-            } else {
-                "Trab: \${snap.workedText} · Falta \${CompanionPrefs.formatDurationPt(liveRem)} (~\${snap.predictedExitStr})"
-            }
-            workloadTv?.setTextColor(
-                if (snap.workloadReached) Color.parseColor("#10B981") else textSec
-            )
-            bankTv?.text = "Banco: \${snap.bankText}"
-            bankTv?.setTextColor(Color.parseColor("#10B981"))
+        val liveRem = CompanionPrefs.computeLiveRemainingMinutes(snap, now)
+        workloadTv?.text = if (!snap.hasFirstPunchToday) {
+            "Aguardando 1ª marcação do dia"
+        } else {
+            "Trab: \${snap.workedText} · Falta \${CompanionPrefs.formatDurationPt(liveRem)} (~\${snap.predictedExitStr})"
         }
+        workloadTv?.setTextColor(
+            if (snap.workloadReached) Color.parseColor("#10B981") else textSec
+        )
+        bankTv?.text = "Banco: \${snap.bankText}"
+        bankTv?.setTextColor(Color.parseColor("#10B981"))
     }
 
     override fun onDestroy() {
@@ -2442,7 +2847,7 @@ import androidx.core.app.NotificationManagerCompat
 class StatusAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val snap = CompanionPrefs.load(context)
-        if (!snap.hasFirstPunchToday) return
+        if (!CompanionPrefs.shouldKeepActiveForeground(snap)) return
 
         val kind = intent.getStringExtra("alarmKind") ?: "hourly_bank"
         val targetEpochMs = intent.getLongExtra("targetEpochMs", 0L)
@@ -2492,21 +2897,13 @@ class StatusAlarmReceiver : BroadcastReceiver() {
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 
 class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
             intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
         ) {
-            val svc = Intent(context, CompanionSyncService::class.java).apply {
-                action = CompanionSyncService.ACTION_START
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(svc)
-            } else {
-                context.startService(svc)
-            }
+            SyncWatchdogReceiver.checkNowAsync(context)
         }
     }
 }
@@ -2524,7 +2921,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
-import android.os.Build
 import android.widget.RemoteViews
 
 class PontoWidgetProvider : AppWidgetProvider() {
@@ -2542,14 +2938,7 @@ class PontoWidgetProvider : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         if (intent.action == "com.pontofacil.pernambucanas.WIDGET_REFRESH") {
-            val svc = Intent(context, CompanionSyncService::class.java).apply {
-                action = CompanionSyncService.ACTION_FORCE_SYNC
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(svc)
-            } else {
-                context.startService(svc)
-            }
+            SyncWatchdogReceiver.checkNowAsync(context)
             updateAllWidgets(context)
         }
     }
@@ -2908,6 +3297,10 @@ COMO ESTE APP FUNCIONA (EXTENSÃO NATIVA DO APP WEB):
     {
       name: 'PontoFacilAndroid/app/src/main/java/com/pontofacil/pernambucanas/CompanionSyncService.kt',
       content: companionSyncServiceKt,
+    },
+    {
+      name: 'PontoFacilAndroid/app/src/main/java/com/pontofacil/pernambucanas/SyncWatchdogReceiver.kt',
+      content: syncWatchdogReceiverKt,
     },
     {
       name: 'PontoFacilAndroid/app/src/main/java/com/pontofacil/pernambucanas/LunchAlarmReceiver.kt',

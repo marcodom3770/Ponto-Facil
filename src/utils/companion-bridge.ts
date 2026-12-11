@@ -679,3 +679,20 @@ export function isCompanionHandlingNotifications(params: {
   return nowMs - lastAckEpoch <= ttlMs;
 }
 
+export function parseStoredCredentialsJson(
+  rawJson: string | null | undefined
+): { usuario: string; senha: string } | null {
+  if (!rawJson || typeof rawJson !== 'string') return null;
+  try {
+    const parsed = JSON.parse(rawJson) as { usuario?: unknown; senha?: unknown };
+    const usuario = typeof parsed?.usuario === 'string' ? parsed.usuario.trim() : '';
+    const senha = typeof parsed?.senha === 'string' ? parsed.senha : '';
+    if (usuario && senha.trim()) {
+      return { usuario, senha };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
